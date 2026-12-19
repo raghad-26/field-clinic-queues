@@ -1,0 +1,356 @@
+
+import hashlib
+import json
+import os
+import time
+from datetime import date
+
+from fastapi import FastAPI, HTTPException, Depends, Header, Response
+from pydantic import BaseModel, Field
+from sqlalchemy import func, text
+from sqlalchemy.orm import Session
+from sqlalchemy.exc import IntegrityError
+
+from queue_service.database import SessionLocal
+from queue_service.models import (
+    QueueBooking,
+    IdempotencyRecord,
+    OutboxEvent
+)
+
+
+app = FastAPI(
+    title="Field Clinic Queue Service",
+    description="Manage patient queues for field clinics",
+    version="2.0.0"
+)
+
+
+# Artificial latency for performance and failure testing
+QUEUE_LATENCY_SECONDS = float(
+    os.getenv("QUEUE_LATENCY_SECONDS", "0")
+)
+
+
+class PatientBooking(BaseModel):
+    patient_id: str = Field(min_length=1)
+    clinic_id: str = Field(min_length=1)
+    booking_date: date = Field(default_factory=date.today)
+
+
+def create_outbox_event(db: Session, event_type: str, payload: dict):
+    event = OutboxEvent(
+        event_type=event_type,
+        payload=payload,
+        status="pending"
+    )
+
+    db.add(event)
+
+
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+@app.get("/")
+def home():
+    return {
+        "message": "Field Clinic Queue Service is running"
+    }
+
+
+@app.post("/queues/book", status_code=201)
+def book_turn(
+    booking: PatientBooking,
+    response: Response,
+    idempotency_key: str = Header(
+        ...,
+        alias="Idempotency-Key",
+        min_length=1,
+        max_length=255
+    ),
+    db: Session = Depends(get_db)
+):
+    idempotency_key = idempotency_key.strip()
+
+    if not idempotency_key:
+        raise HTTPException(
+            status_code=400,
+            detail="Idempotency-Key cannot be empty"
+        )
+
+    request_data = {
+        "patient_id": booking.patient_id,
+        "clinic_id": booking.clinic_id,
+        "booking_date": booking.booking_date.isoformat()
+    }
+
+    request_json = json.dumps(
+        request_data,
+        sort_keys=True,
+        separators=(",", ":")
+    )
+
+    request_hash = hashlib.sha256(
+        request_json.encode("utf-8")
+    ).hexdigest()
+
+    try:
+        with db.begin():
+
+            # Lock the idempotency key to handle concurrent retries
+            db.execute(
+                text(
+                    "SELECT pg_advisory_xact_lock("
+                    "hashtext(:lock_key)::bigint)"
+                ),
+                {"lock_key": f"idempotency:{idempotency_key}"}
+            )
+
+            # Check whether this request was already processed
+            existing_record = db.query(
+                IdempotencyRecord
+            ).filter(
+                IdempotencyRecord.idempotency_key == idempotency_key
+            ).first()
+
+            if existing_record:
+
+                # Reject reuse of the same key with different data
+                if existing_record.request_hash != request_hash:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=(
+                            "Idempotency-Key was already used "
+                            "with different booking data"
+                        )
+                    )
+
+                # Return the previously saved response
+                result = existing_record.response_json
+
+                # Mark this response as an idempotent replay
+                response.headers["Idempotent-Replayed"] = "true"
+
+            else:
+
+                # Serialize bookings for the same clinic and day
+                lock_key = (
+                    f"booking:{booking.clinic_id}:"
+                    f"{booking.booking_date}"
+                )
+
+                db.execute(
+                    text(
+                        "SELECT pg_advisory_xact_lock("
+                        "hashtext(:lock_key)::bigint)"
+                    ),
+                    {"lock_key": lock_key}
+                )
+
+                # Prevent duplicate patient bookings
+                existing = db.query(QueueBooking).filter(
+                    QueueBooking.patient_id == booking.patient_id,
+                    QueueBooking.clinic_id == booking.clinic_id,
+                    QueueBooking.booking_date == booking.booking_date
+                ).first()
+
+                if existing:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=(
+                            "Patient already has a turn "
+                            "in this clinic today"
+                        )
+                    )
+
+                # Find the next available turn number
+                last_turn = db.query(
+                    func.max(QueueBooking.turn_number)
+                ).filter(
+                    QueueBooking.clinic_id == booking.clinic_id,
+                    QueueBooking.booking_date == booking.booking_date
+                ).scalar()
+
+                turn_number = (last_turn or 0) + 1
+
+                new_booking = QueueBooking(
+                    patient_id=booking.patient_id,
+                    clinic_id=booking.clinic_id,
+                    booking_date=booking.booking_date,
+                    turn_number=turn_number,
+                    status="waiting"
+                )
+
+                db.add(new_booking)
+                db.flush()
+
+                result = {
+                    "id": new_booking.id,
+                    "patient_id": new_booking.patient_id,
+                    "clinic_id": new_booking.clinic_id,
+                    "booking_date": (
+                        new_booking.booking_date.isoformat()
+                    ),
+                    "turn_number": new_booking.turn_number,
+                    "status": new_booking.status
+                }
+
+                # Save the key and response in the same transaction
+                idempotency_record = IdempotencyRecord(
+                    idempotency_key=idempotency_key,
+                    request_hash=request_hash,
+                    response_json=result
+                )
+
+                db.add(idempotency_record)
+
+                # Create booking event in the same transaction
+                create_outbox_event(
+                    db,
+                    "booking_created",
+                    result
+                )
+
+                # Mark this as a new booking
+                response.headers["Idempotent-Replayed"] = "false"
+
+        return result
+
+    except HTTPException:
+        raise
+
+    except IntegrityError:
+        raise HTTPException(
+            status_code=409,
+            detail="Duplicate booking or turn number"
+        )
+
+
+@app.get("/queues/{clinic_id}")
+def get_clinic_queue(
+    clinic_id: str,
+    booking_date: date = None,
+    db: Session = Depends(get_db)
+):
+    # Apply artificial latency only when configured
+    if QUEUE_LATENCY_SECONDS > 0:
+        time.sleep(QUEUE_LATENCY_SECONDS)
+
+    selected_date = booking_date or date.today()
+
+    bookings = db.query(QueueBooking).filter(
+        QueueBooking.clinic_id == clinic_id,
+        QueueBooking.booking_date == selected_date
+    ).order_by(
+        QueueBooking.turn_number
+    ).all()
+
+    return {
+        "clinic_id": clinic_id,
+        "booking_date": selected_date.isoformat(),
+        "queue": [
+            {
+                "id": item.id,
+                "patient_id": item.patient_id,
+                "clinic_id": item.clinic_id,
+                "booking_date": item.booking_date.isoformat(),
+                "turn_number": item.turn_number,
+                "status": item.status
+            }
+            for item in bookings
+        ]
+    }
+
+
+@app.delete("/queues/bookings/{booking_id}")
+def cancel_booking(
+    booking_id: int,
+    db: Session = Depends(get_db)
+):
+    with db.begin():
+        booking = db.query(QueueBooking).filter(
+            QueueBooking.id == booking_id
+        ).with_for_update().first()
+
+        if not booking:
+            raise HTTPException(
+                status_code=404,
+                detail="Booking not found"
+            )
+
+        if booking.status != "waiting":
+            raise HTTPException(
+                status_code=409,
+                detail="Only waiting bookings can be cancelled"
+            )
+
+        booking.status = "cancelled"
+
+        result = {
+            "message": "Booking cancelled successfully",
+            "booking_id": booking.id,
+            "patient_id": booking.patient_id,
+            "clinic_id": booking.clinic_id,
+            "booking_date": booking.booking_date.isoformat(),
+            "turn_number": booking.turn_number,
+            "status": booking.status
+        }
+
+        # Create cancellation event in the same transaction
+        create_outbox_event(
+            db,
+            "booking_cancelled",
+            result
+        )
+
+    return result
+
+
+@app.post("/queues/{clinic_id}/call-next")
+def call_next_patient(
+    clinic_id: str,
+    booking_date: date = None,
+    db: Session = Depends(get_db)
+):
+    selected_date = booking_date or date.today()
+
+    with db.begin():
+        booking = db.query(QueueBooking).filter(
+            QueueBooking.clinic_id == clinic_id,
+            QueueBooking.booking_date == selected_date,
+            QueueBooking.status == "waiting"
+        ).order_by(
+            QueueBooking.turn_number
+        ).with_for_update().first()
+
+        if not booking:
+            raise HTTPException(
+                status_code=404,
+                detail="No waiting patients in this clinic"
+            )
+
+        booking.status = "called"
+
+        result = {
+            "message": "Patient called successfully",
+            "booking_id": booking.id,
+            "patient_id": booking.patient_id,
+            "clinic_id": booking.clinic_id,
+            "booking_date": booking.booking_date.isoformat(),
+            "turn_number": booking.turn_number,
+            "status": booking.status
+        }
+
+        # Create patient-called event in the same transaction
+        create_outbox_event(
+            db,
+            "patient_called",
+            result
+        )
+
+    return result

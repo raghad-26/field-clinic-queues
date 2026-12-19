@@ -1,0 +1,441 @@
+
+import pytest
+
+from concurrent.futures import ThreadPoolExecutor
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+from queue_service.database import Base
+from queue_service.models import (
+    QueueBooking,
+    IdempotencyRecord,
+    OutboxEvent
+)
+from queue_service.main import app, get_db
+
+
+TEST_DATABASE_URL = (
+    "postgresql+psycopg2://clinic_user:clinic_dev_password"
+    "@localhost:5432/field_clinic_test_db"
+)
+
+test_engine = create_engine(
+    TEST_DATABASE_URL,
+    pool_pre_ping=True
+)
+
+TestingSessionLocal = sessionmaker(
+    autocommit=False,
+    autoflush=False,
+    bind=test_engine
+)
+
+Base.metadata.create_all(bind=test_engine)
+
+
+def override_get_db():
+    db = TestingSessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+@pytest.fixture
+def client():
+    with TestingSessionLocal() as db:
+        db.query(OutboxEvent).delete()
+        db.query(IdempotencyRecord).delete()
+        db.query(QueueBooking).delete()
+        db.commit()
+
+    app.dependency_overrides[get_db] = override_get_db
+
+    with TestClient(app) as test_client:
+        yield test_client
+
+    app.dependency_overrides.clear()
+
+
+def test_book_new_turn(client):
+    response = client.post(
+        "/queues/book",
+        json={
+            "patient_id": "TEST001",
+            "clinic_id": "C001",
+            "booking_date": "2026-12-19"
+        },
+        headers={"Idempotency-Key": "test-new-001"}
+    )
+
+    assert response.status_code == 201
+    assert response.json()["turn_number"] == 1
+
+
+def test_get_clinic_queue(client):
+    client.post(
+        "/queues/book",
+        json={
+            "patient_id": "TEST001",
+            "clinic_id": "C001",
+            "booking_date": "2026-12-19"
+        },
+        headers={"Idempotency-Key": "test-queue-001"}
+    )
+
+    response = client.get(
+        "/queues/C001",
+        params={"booking_date": "2026-12-19"}
+    )
+
+    assert response.status_code == 200
+    assert len(response.json()["queue"]) == 1
+    assert response.json()["queue"][0]["patient_id"] == "TEST001"
+
+
+def test_prevent_duplicate_booking(client):
+    booking = {
+        "patient_id": "TEST001",
+        "clinic_id": "C001",
+        "booking_date": "2026-12-19"
+    }
+
+    first_response = client.post(
+        "/queues/book",
+        json=booking,
+        headers={"Idempotency-Key": "test-duplicate-001"}
+    )
+
+    second_response = client.post(
+        "/queues/book",
+        json=booking,
+        headers={"Idempotency-Key": "test-duplicate-002"}
+    )
+
+    assert first_response.status_code == 201
+    assert second_response.status_code == 409
+
+
+def test_assign_next_turn_number(client):
+    first_response = client.post(
+        "/queues/book",
+        json={
+            "patient_id": "TEST001",
+            "clinic_id": "C001",
+            "booking_date": "2026-12-19"
+        },
+        headers={"Idempotency-Key": "test-turn-001"}
+    )
+
+    second_response = client.post(
+        "/queues/book",
+        json={
+            "patient_id": "TEST002",
+            "clinic_id": "C001",
+            "booking_date": "2026-12-19"
+        },
+        headers={"Idempotency-Key": "test-turn-002"}
+    )
+
+    assert first_response.status_code == 201
+    assert second_response.status_code == 201
+    assert first_response.json()["turn_number"] == 1
+    assert second_response.json()["turn_number"] == 2
+
+
+def test_turn_numbers_are_independent_between_clinics(client):
+    response = client.post(
+        "/queues/book",
+        json={
+            "patient_id": "TEST001",
+            "clinic_id": "C002",
+            "booking_date": "2026-12-19"
+        },
+        headers={"Idempotency-Key": "test-clinic-001"}
+    )
+
+    assert response.status_code == 201
+    assert response.json()["turn_number"] == 1
+
+
+def test_cancel_waiting_booking(client):
+    booking_response = client.post(
+        "/queues/book",
+        json={
+            "patient_id": "TEST001",
+            "clinic_id": "C001",
+            "booking_date": "2026-12-19"
+        },
+        headers={"Idempotency-Key": "test-cancel-001"}
+    )
+
+    booking_id = booking_response.json()["id"]
+
+    response = client.delete(
+        f"/queues/bookings/{booking_id}"
+    )
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "cancelled"
+
+
+def test_cancel_already_cancelled_booking(client):
+    booking_response = client.post(
+        "/queues/book",
+        json={
+            "patient_id": "TEST001",
+            "clinic_id": "C001",
+            "booking_date": "2026-12-19"
+        },
+        headers={"Idempotency-Key": "test-cancel-002"}
+    )
+
+    booking_id = booking_response.json()["id"]
+
+    first_cancel = client.delete(
+        f"/queues/bookings/{booking_id}"
+    )
+
+    second_cancel = client.delete(
+        f"/queues/bookings/{booking_id}"
+    )
+
+    assert first_cancel.status_code == 200
+    assert second_cancel.status_code == 409
+
+
+def test_call_next_patient(client):
+    client.post(
+        "/queues/book",
+        json={
+            "patient_id": "TEST001",
+            "clinic_id": "C001",
+            "booking_date": "2026-12-19"
+        },
+        headers={"Idempotency-Key": "test-call-001"}
+    )
+
+    response = client.post(
+        "/queues/C001/call-next"
+    )
+
+    assert response.status_code == 200
+    assert response.json()["patient_id"] == "TEST001"
+    assert response.json()["status"] == "called"
+
+
+def test_call_next_empty_queue(client):
+    response = client.post(
+        "/queues/C001/call-next"
+    )
+
+    assert response.status_code == 404
+
+
+def test_idempotency_replays_same_booking(client):
+    booking = {
+        "patient_id": "TEST001",
+        "clinic_id": "C001",
+        "booking_date": "2026-12-19"
+    }
+
+    first_response = client.post(
+        "/queues/book",
+        json=booking,
+        headers={"Idempotency-Key": "test-replay-001"}
+    )
+
+    second_response = client.post(
+        "/queues/book",
+        json=booking,
+        headers={"Idempotency-Key": "test-replay-001"}
+    )
+
+    assert first_response.status_code == 201
+    assert second_response.status_code == 201
+    assert first_response.json()["id"] == second_response.json()["id"]
+    assert first_response.json()["turn_number"] == second_response.json()["turn_number"]
+
+
+def test_idempotency_rejects_different_data(client):
+    first_response = client.post(
+        "/queues/book",
+        json={
+            "patient_id": "TEST001",
+            "clinic_id": "C001",
+            "booking_date": "2026-12-19"
+        },
+        headers={"Idempotency-Key": "test-reuse-001"}
+    )
+
+    second_response = client.post(
+        "/queues/book",
+        json={
+            "patient_id": "TEST002",
+            "clinic_id": "C001",
+            "booking_date": "2026-12-19"
+        },
+        headers={"Idempotency-Key": "test-reuse-001"}
+    )
+
+    assert first_response.status_code == 201
+    assert second_response.status_code == 409
+
+
+def test_concurrent_bookings_get_different_turn_numbers(client):
+
+    def make_booking(patient_id, key):
+        with TestClient(app) as concurrent_client:
+            return concurrent_client.post(
+                "/queues/book",
+                json={
+                    "patient_id": patient_id,
+                    "clinic_id": "C010",
+                    "booking_date": "2026-12-20"
+                },
+                headers={"Idempotency-Key": key}
+            )
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        future1 = executor.submit(
+            make_booking,
+            "CONCURRENT001",
+            "concurrent-key-001"
+        )
+
+        future2 = executor.submit(
+            make_booking,
+            "CONCURRENT002",
+            "concurrent-key-002"
+        )
+
+        response1 = future1.result()
+        response2 = future2.result()
+
+    assert response1.status_code == 201
+    assert response2.status_code == 201
+
+    turn_numbers = {
+        response1.json()["turn_number"],
+        response2.json()["turn_number"]
+    }
+
+    assert turn_numbers == {1, 2}
+
+
+# Outbox tests
+
+
+def test_booking_creates_outbox_event(client):
+    response = client.post(
+        "/queues/book",
+        json={
+            "patient_id": "OUTBOX001",
+            "clinic_id": "C020",
+            "booking_date": "2026-12-19"
+        },
+        headers={"Idempotency-Key": "outbox-booking-001"}
+    )
+
+    assert response.status_code == 201
+
+    with TestingSessionLocal() as db:
+        events = db.query(OutboxEvent).filter_by(
+            event_type="booking_created"
+        ).all()
+
+        assert len(events) == 1
+        assert events[0].payload["patient_id"] == "OUTBOX001"
+        assert events[0].status == "pending"
+
+
+def test_idempotency_replay_does_not_create_duplicate_outbox_event(client):
+    booking = {
+        "patient_id": "OUTBOX002",
+        "clinic_id": "C020",
+        "booking_date": "2026-12-19"
+    }
+
+    first_response = client.post(
+        "/queues/book",
+        json=booking,
+        headers={"Idempotency-Key": "outbox-replay-001"}
+    )
+
+    second_response = client.post(
+        "/queues/book",
+        json=booking,
+        headers={"Idempotency-Key": "outbox-replay-001"}
+    )
+
+    assert first_response.status_code == 201
+    assert second_response.status_code == 201
+
+    with TestingSessionLocal() as db:
+        events = db.query(OutboxEvent).filter_by(
+            event_type="booking_created"
+        ).all()
+
+        assert len(events) == 1
+
+
+def test_cancellation_creates_outbox_event(client):
+    booking_response = client.post(
+        "/queues/book",
+        json={
+            "patient_id": "OUTBOX003",
+            "clinic_id": "C020",
+            "booking_date": "2026-12-19"
+        },
+        headers={"Idempotency-Key": "outbox-cancel-booking-001"}
+    )
+
+    assert booking_response.status_code == 201
+
+    booking_id = booking_response.json()["id"]
+
+    cancel_response = client.delete(
+        f"/queues/bookings/{booking_id}"
+    )
+
+    assert cancel_response.status_code == 200
+
+    with TestingSessionLocal() as db:
+        events = db.query(OutboxEvent).filter_by(
+            event_type="booking_cancelled"
+        ).all()
+
+        assert len(events) == 1
+        assert events[0].payload["booking_id"] == booking_id
+        assert events[0].status == "pending"
+
+
+def test_call_next_creates_outbox_event(client):
+    booking_response = client.post(
+        "/queues/book",
+        json={
+            "patient_id": "OUTBOX004",
+            "clinic_id": "C020",
+            "booking_date": "2026-12-19"
+        },
+        headers={"Idempotency-Key": "outbox-call-booking-001"}
+    )
+
+    assert booking_response.status_code == 201
+
+    response = client.post(
+        "/queues/C020/call-next",
+        params={"booking_date": "2026-12-19"}
+    )
+
+    assert response.status_code == 200
+
+    with TestingSessionLocal() as db:
+        events = db.query(OutboxEvent).filter_by(
+            event_type="patient_called"
+        ).all()
+
+        assert len(events) == 1
+        assert events[0].payload["patient_id"] == "OUTBOX004"
+        assert events[0].status == "pending"

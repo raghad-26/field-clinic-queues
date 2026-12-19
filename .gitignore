@@ -1,0 +1,25 @@
+
+# Python virtual environment
+.venv/
+venv/
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Environment variables and secrets
+.env
+**/.env
+
+# Test cache
+.pytest_cache/
+
+# IDE settings
+.vscode/
+
+# Logs
+*.log
+
+# Backup files
+*_before_*.py
+compose_before_*.yaml
