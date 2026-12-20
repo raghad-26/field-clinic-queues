@@ -1,6 +1,8 @@
 
 import pytest
+import httpx
 
+from types import SimpleNamespace
 from concurrent.futures import ThreadPoolExecutor
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
@@ -42,8 +44,30 @@ def override_get_db():
         db.close()
 
 
+def mock_active_clinic(clinic_id):
+    return SimpleNamespace(
+        status_code=200,
+        json=lambda: {
+            "clinic_id": clinic_id,
+            "name": "Test Clinic",
+            "location": "Test Location",
+            "description": "Test clinic",
+            "is_active": True
+        }
+    )
+
+
 @pytest.fixture
-def client():
+def client(monkeypatch):
+
+    # Mock Clinic Service so tests do not depend on Docker
+    monkeypatch.setattr(
+        "queue_service.main.httpx.get",
+        lambda url, timeout: mock_active_clinic(
+            url.rstrip("/").split("/")[-1]
+        )
+    )
+
     with TestingSessionLocal() as db:
         db.query(OutboxEvent).delete()
         db.query(IdempotencyRecord).delete()
@@ -56,6 +80,9 @@ def client():
         yield test_client
 
     app.dependency_overrides.clear()
+
+
+# Basic booking tests
 
 
 def test_book_new_turn(client):
@@ -159,6 +186,87 @@ def test_turn_numbers_are_independent_between_clinics(client):
     assert response.json()["turn_number"] == 1
 
 
+# Clinic Service integration validation tests
+
+
+def test_booking_rejected_when_clinic_not_found(client, monkeypatch):
+    monkeypatch.setattr(
+        "queue_service.main.httpx.get",
+        lambda url, timeout: SimpleNamespace(
+            status_code=404,
+            json=lambda: {"detail": "Clinic not found"}
+        )
+    )
+
+    response = client.post(
+        "/queues/book",
+        json={
+            "patient_id": "TEST404",
+            "clinic_id": "UNKNOWN",
+            "booking_date": "2026-12-19"
+        },
+        headers={"Idempotency-Key": "test-clinic-404"}
+    )
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Clinic not found"
+
+
+def test_booking_rejected_when_clinic_is_inactive(client, monkeypatch):
+    monkeypatch.setattr(
+        "queue_service.main.httpx.get",
+        lambda url, timeout: SimpleNamespace(
+            status_code=200,
+            json=lambda: {
+                "clinic_id": "INACTIVE001",
+                "is_active": False
+            }
+        )
+    )
+
+    response = client.post(
+        "/queues/book",
+        json={
+            "patient_id": "TEST_INACTIVE",
+            "clinic_id": "INACTIVE001",
+            "booking_date": "2026-12-19"
+        },
+        headers={"Idempotency-Key": "test-inactive-001"}
+    )
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == "Clinic is inactive"
+
+
+def test_booking_returns_503_when_clinic_service_unavailable(
+    client,
+    monkeypatch
+):
+    def raise_connection_error(url, timeout):
+        raise httpx.ConnectError("Clinic Service unavailable")
+
+    monkeypatch.setattr(
+        "queue_service.main.httpx.get",
+        raise_connection_error
+    )
+
+    response = client.post(
+        "/queues/book",
+        json={
+            "patient_id": "TEST_UNAVAILABLE",
+            "clinic_id": "C001",
+            "booking_date": "2026-12-19"
+        },
+        headers={"Idempotency-Key": "test-unavailable-001"}
+    )
+
+    assert response.status_code == 503
+    assert response.json()["detail"] == "Clinic Service is unavailable"
+
+
+# Cancellation tests
+
+
 def test_cancel_waiting_booking(client):
     booking_response = client.post(
         "/queues/book",
@@ -169,6 +277,8 @@ def test_cancel_waiting_booking(client):
         },
         headers={"Idempotency-Key": "test-cancel-001"}
     )
+
+    assert booking_response.status_code == 201
 
     booking_id = booking_response.json()["id"]
 
@@ -205,8 +315,11 @@ def test_cancel_already_cancelled_booking(client):
     assert second_cancel.status_code == 409
 
 
+# Call next tests
+
+
 def test_call_next_patient(client):
-    client.post(
+    booking_response = client.post(
         "/queues/book",
         json={
             "patient_id": "TEST001",
@@ -216,8 +329,11 @@ def test_call_next_patient(client):
         headers={"Idempotency-Key": "test-call-001"}
     )
 
+    assert booking_response.status_code == 201
+
     response = client.post(
-        "/queues/C001/call-next"
+        "/queues/C001/call-next",
+        params={"booking_date": "2026-12-19"}
     )
 
     assert response.status_code == 200
@@ -231,6 +347,9 @@ def test_call_next_empty_queue(client):
     )
 
     assert response.status_code == 404
+
+
+# Idempotency tests
 
 
 def test_idempotency_replays_same_booking(client):
@@ -256,6 +375,7 @@ def test_idempotency_replays_same_booking(client):
     assert second_response.status_code == 201
     assert first_response.json()["id"] == second_response.json()["id"]
     assert first_response.json()["turn_number"] == second_response.json()["turn_number"]
+    assert second_response.headers["Idempotent-Replayed"] == "true"
 
 
 def test_idempotency_rejects_different_data(client):
