@@ -67,5 +67,40 @@ services:
         condition: service_healthy
     restart: unless-stopped
 
+  notification_service:
+    build:
+      context: .
+      dockerfile: notification_service/Dockerfile
+    container_name: field-clinic-notification
+    environment:
+      DATABASE_URL: postgresql+psycopg2://clinic_user:clinic_dev_password@db:5432/field_clinic_db
+    ports:
+      - "8002:8002"
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+
+  notification_consumer:
+    build:
+      context: .
+      dockerfile: notification_service/Dockerfile
+    container_name: field-clinic-notification-consumer
+    command: ["python", "-m", "notification_service.consumer"]
+    environment:
+      DATABASE_URL: postgresql+psycopg2://clinic_user:clinic_dev_password@db:5432/field_clinic_db
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: "5672"
+      RABBITMQ_USER: clinic_user
+      RABBITMQ_PASSWORD: clinic_dev_password
+      NOTIFICATION_MAX_RETRY_ATTEMPTS: "3"
+      NOTIFICATION_RETRY_DELAY_MS: "5000"
+    depends_on:
+      db:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    restart: unless-stopped
+
 volumes:
   postgres_data:
