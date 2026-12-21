@@ -46,7 +46,27 @@ services:
     depends_on:
       db:
         condition: service_healthy
+      queue_db_init:
+        condition: service_completed_successfully
+      clinic_service:
+        condition: service_started
     restart: unless-stopped
+
+  queue_db_init:
+    build:
+      context: .
+      dockerfile: queue_service/Dockerfile
+    container_name: field-clinic-queue-db-init
+    command:
+      - python
+      - -c
+      - "from queue_service.database import Base, engine; from queue_service import models; Base.metadata.create_all(bind=engine); print('Queue Service tables are ready')"
+    environment:
+      DATABASE_URL: postgresql+psycopg2://clinic_user:clinic_dev_password@db:5432/field_clinic_db
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
 
   outbox_publisher:
     build:
@@ -66,6 +86,8 @@ services:
         condition: service_healthy
       rabbitmq:
         condition: service_healthy
+      queue_db_init:
+        condition: service_completed_successfully
     restart: unless-stopped
 
   clinic_service:
