@@ -1,4 +1,4 @@
-
+// Queue service - developed by Raghad
 import os
 
 from sqlalchemy import create_engine
