@@ -5,6 +5,11 @@ from sqlalchemy.orm import Session
 
 from notification_service.database import SessionLocal, init_db
 from notification_service.models import Notification
+from notification_service.schemas import (
+    HealthResponse,
+    NotificationListResponse,
+    NotificationResponse
+)
 
 
 @asynccontextmanager
@@ -62,14 +67,14 @@ def serialize_notification(notification):
     }
 
 
-@app.get("/")
+@app.get("/", response_model=HealthResponse)
 def home():
     return {
         "message": "Field Clinic Notification Service is running"
     }
 
 
-@app.get("/notifications")
+@app.get("/notifications", response_model=NotificationListResponse)
 def list_notifications(
     patient_id: str = None,
     clinic_id: str = None,
@@ -107,7 +112,11 @@ def list_notifications(
     }
 
 
-@app.get("/notifications/{notification_id}")
+@app.get(
+    "/notifications/{notification_id}",
+    response_model=NotificationResponse,
+    responses={404: {"description": "Notification not found"}}
+)
 def get_notification(
     notification_id: int,
     db: Session = Depends(get_db)

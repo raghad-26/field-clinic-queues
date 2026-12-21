@@ -38,6 +38,63 @@ CLINIC_SERVICE_URL = os.getenv(
     "CLINIC_SERVICE_URL",
     "http://clinic_service:8002"
 )
+CLINIC_SERVICE_TIMEOUT = float(
+    os.getenv("CLINIC_SERVICE_TIMEOUT", "1.0")
+)
+CLINIC_SERVICE_MAX_ATTEMPTS = max(
+    1,
+    int(os.getenv("CLINIC_SERVICE_MAX_ATTEMPTS", "3"))
+)
+CLINIC_SERVICE_BACKOFF_SECONDS = float(
+    os.getenv("CLINIC_SERVICE_BACKOFF_SECONDS", "0.1")
+)
+CLINIC_SERVICE_RETRY_BUDGET_SECONDS = float(
+    os.getenv("CLINIC_SERVICE_RETRY_BUDGET_SECONDS", "2.0")
+)
+
+
+def clinic_service_get(url: str):
+    """
+    Call the Clinic Service with a bounded timeout and retry transient
+    failures using exponential backoff. HTTP 4xx responses are not retried,
+    and retries stop once the total retry budget is exhausted.
+    """
+    last_error = None
+    last_response = None
+    started_at = time.perf_counter()
+
+    for attempt in range(CLINIC_SERVICE_MAX_ATTEMPTS):
+        try:
+            response = httpx.get(
+                url,
+                timeout=CLINIC_SERVICE_TIMEOUT
+            )
+
+            if response.status_code < 500:
+                return response
+
+            last_response = response
+
+        except httpx.RequestError as error:
+            last_error = error
+
+        if attempt >= CLINIC_SERVICE_MAX_ATTEMPTS - 1:
+            break
+
+        if (
+            time.perf_counter() - started_at
+            >= CLINIC_SERVICE_RETRY_BUDGET_SECONDS
+        ):
+            break
+
+        time.sleep(
+            CLINIC_SERVICE_BACKOFF_SECONDS * (2 ** attempt)
+        )
+
+    if last_response is not None:
+        return last_response
+
+    raise last_error
 
 
 class PatientBooking(BaseModel):
@@ -63,9 +120,8 @@ def validate_clinic(clinic_id: str):
     """
 
     try:
-        clinic_response = httpx.get(
-            f"{CLINIC_SERVICE_URL}/clinics/{clinic_id}",
-            timeout=3.0
+        clinic_response = clinic_service_get(
+            f"{CLINIC_SERVICE_URL}/clinics/{clinic_id}"
         )
 
     except httpx.RequestError:
@@ -116,9 +172,8 @@ def validate_working_hours(clinic_id: str, booking_date: date):
     that the current time is inside the clinic working hours.
     """
     try:
-        hours_response = httpx.get(
-            f"{CLINIC_SERVICE_URL}/clinics/{clinic_id}/working-hours",
-            timeout=3.0
+        hours_response = clinic_service_get(
+            f"{CLINIC_SERVICE_URL}/clinics/{clinic_id}/working-hours"
         )
     except httpx.RequestError:
         raise HTTPException(

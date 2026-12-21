@@ -1,0 +1,142 @@
+{
+  "run_id": "7D8975",
+  "timestamp_utc": "2026-12-21T11:09:02Z",
+  "booking_date": "2026-12-28",
+  "clinic_id": "EXPERIMENT_CLINIC",
+  "queue_read_requests": 50,
+  "scenarios": {
+    "normal": {
+      "queue_reads": {
+        "total_requests": 50,
+        "successful_requests": 50,
+        "status_counts": {
+          "200": 50
+        },
+        "transport_errors": 0,
+        "average_ms": 14.26,
+        "p50_ms": 12.84,
+        "p95_ms": 24.53,
+        "min_ms": 8.33,
+        "max_ms": 32.59
+      },
+      "bookings": {
+        "total_requests": 10,
+        "successful_requests": 10,
+        "status_counts": {
+          "201": 10
+        },
+        "transport_errors": 0,
+        "average_ms": 66.96,
+        "p50_ms": 52.69,
+        "p95_ms": 133.2,
+        "min_ms": 47.55,
+        "max_ms": 189.45
+      },
+      "created_booking_ids": [
+        84,
+        85,
+        86,
+        87,
+        88,
+        89,
+        90,
+        91,
+        92,
+        93
+      ]
+    },
+    "latency": {
+      "total_requests": 50,
+      "successful_requests": 50,
+      "status_counts": {
+        "200": 50
+      },
+      "transport_errors": 0,
+      "average_ms": 215.08,
+      "p50_ms": 211.79,
+      "p95_ms": 226.3,
+      "min_ms": 210.01,
+      "max_ms": 294.67,
+      "injected_latency_ms": 200.0
+    },
+    "clinic-down": {
+      "while_clinic_down": {
+        "bookings": {
+          "total_requests": 20,
+          "successful_requests": 0,
+          "status_counts": {
+            "503": 20
+          },
+          "transport_errors": 0,
+          "average_ms": 3339.21,
+          "p50_ms": 3332.89,
+          "p95_ms": 3403.34,
+          "min_ms": 3311.27,
+          "max_ms": 3417.65
+        },
+        "queue_reads": {
+          "total_requests": 10,
+          "successful_requests": 10,
+          "status_counts": {
+            "200": 10
+          },
+          "transport_errors": 0,
+          "average_ms": 20.04,
+          "p50_ms": 9.61,
+          "p95_ms": 65.18,
+          "min_ms": 7.85,
+          "max_ms": 104.81
+        }
+      },
+      "after_clinic_restart": {
+        "bookings": {
+          "total_requests": 20,
+          "successful_requests": 20,
+          "status_counts": {
+            "201": 20
+          },
+          "transport_errors": 0,
+          "average_ms": 58.3,
+          "p50_ms": 52.76,
+          "p95_ms": 80.4,
+          "min_ms": 47.78,
+          "max_ms": 101.18
+        },
+        "unique_turn_numbers": true,
+        "turn_numbers_are_consecutive": true,
+        "bookings_visible_in_queue": 20
+      },
+      "idempotent_replay": {
+        "status_code": 201,
+        "replayed_header": "true",
+        "same_booking_id": true,
+        "elapsed_ms": 12.66,
+        "error": null
+      }
+    },
+    "consumer-down": {
+      "bookings_while_consumer_stopped": {
+        "total_requests": 10,
+        "successful_requests": 10,
+        "status_counts": {
+          "201": 10
+        },
+        "transport_errors": 0,
+        "average_ms": 75.33,
+        "p50_ms": 71.76,
+        "p95_ms": 114.99,
+        "min_ms": 50.53,
+        "max_ms": 119.53
+      },
+      "notification_visible_while_consumer_stopped": false,
+      "notification_after_restart": {
+        "event_type": "booking_created",
+        "status": "sent",
+        "channel": "email",
+        "clinic_name": "Experiment Clinic",
+        "turn_number": 111
+      },
+      "delay_from_booking_to_notification_ms": 10660.91
+    }
+  }
+}

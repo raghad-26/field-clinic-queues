@@ -51,7 +51,6 @@ services:
     build:
       context: .
       dockerfile: clinic_service/Dockerfile
-    container_name: field-clinic-clinic-migrate
     command:
       - sh
       - -c
@@ -67,7 +66,6 @@ services:
     build:
       context: .
       dockerfile: queue_service/Dockerfile
-    container_name: field-clinic-queue-migrate
     command:
       - sh
       - -c
@@ -83,7 +81,6 @@ services:
     build:
       context: .
       dockerfile: notification_service/Dockerfile
-    container_name: field-clinic-notification-migrate
     command:
       - sh
       - -c
@@ -99,7 +96,6 @@ services:
     build:
       context: .
       dockerfile: clinic_service/Dockerfile
-    container_name: field-clinic-clinic
     environment:
       DATABASE_URL: postgresql+psycopg2://clinic_user:clinic_dev_password@db:5432/clinic_db
     ports:
@@ -121,11 +117,14 @@ services:
     build:
       context: .
       dockerfile: queue_service/Dockerfile
-    container_name: field-clinic-queue
     environment:
       DATABASE_URL: postgresql+psycopg2://clinic_user:clinic_dev_password@db:5432/queue_db
       QUEUE_LATENCY_SECONDS: ${QUEUE_LATENCY_SECONDS:-0}
       CLINIC_SERVICE_URL: http://clinic_service:8002
+      CLINIC_SERVICE_TIMEOUT: "1.0"
+      CLINIC_SERVICE_MAX_ATTEMPTS: "3"
+      CLINIC_SERVICE_BACKOFF_SECONDS: "0.1"
+      CLINIC_SERVICE_RETRY_BUDGET_SECONDS: "2.0"
     ports:
       - "8001:8001"
     depends_on:
@@ -147,7 +146,6 @@ services:
     build:
       context: .
       dockerfile: queue_service/Dockerfile
-    container_name: field-clinic-outbox-publisher
     command: ["python", "-m", "queue_service.outbox_publisher"]
     environment:
       DATABASE_URL: postgresql+psycopg2://clinic_user:clinic_dev_password@db:5432/queue_db
@@ -169,7 +167,6 @@ services:
     build:
       context: .
       dockerfile: notification_service/Dockerfile
-    container_name: field-clinic-notification
     environment:
       DATABASE_URL: postgresql+psycopg2://clinic_user:clinic_dev_password@db:5432/notification_db
     ports:
@@ -191,7 +188,6 @@ services:
     build:
       context: .
       dockerfile: notification_service/Dockerfile
-    container_name: field-clinic-notification-consumer
     command: ["python", "-m", "notification_service.consumer"]
     environment:
       DATABASE_URL: postgresql+psycopg2://clinic_user:clinic_dev_password@db:5432/notification_db

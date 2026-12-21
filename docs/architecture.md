@@ -108,6 +108,8 @@ Before creating a new booking, the Queue Service sends an HTTP request to the Cl
 
 The Queue Service then requests the clinic working hours from the Clinic Service and verifies that the requested weekday is configured as an open day. For same-day bookings, it also verifies that the current time is inside the clinic working hours. Bookings for past dates are rejected before the Clinic Service is contacted.
 
+Clinic Service calls use a 1-second timeout per attempt, up to 3 attempts with exponential backoff (0.1 s, then 0.2 s), and a 2-second total retry budget. Transport errors and HTTP 5xx responses are retried; HTTP 4xx responses are not. If validation still fails, the Queue Service returns HTTP 503 without creating a booking.
+
 ### 5.2 Asynchronous Communication
 
 RabbitMQ is used for asynchronous event communication.
@@ -177,7 +179,7 @@ The Clinic Service and Notification Service also keep table creation on startup 
 
 Each clinic has an independent daily queue.
 
-The Queue Service uses PostgreSQL transactions and advisory locks to coordinate concurrent booking requests.
+The Queue Service uses PostgreSQL transactions and advisory locks to coordinate concurrent booking requests. A transaction-scoped advisory lock on the idempotency key serialises concurrent retries, and a second advisory lock on `booking:{clinic_id}:{booking_date}` serialises turn allocation for the same clinic and date across all Queue Service instances. Cancellation and call-next use row-level `SELECT ... FOR UPDATE` locks.
 
 Database unique constraints prevent:
 
@@ -227,7 +229,7 @@ The Queue Service returns HTTP 503 if the Clinic Service cannot be reached durin
 
 The Notification Consumer moves failed messages to the retry queue `clinic.notifications.retry`. After the retry delay expires, messages return to the main queue. After three failed attempts, messages are moved to the dead-letter queue `clinic.notifications.dlq`. Invalid messages are moved directly to the dead-letter queue.
 
-Performance testing measures response times, including average latency, P50, and P95.
+Performance and failure testing is automated in `scripts/experiment.py` and measures response times, including average latency, P50, and P95 under normal load, artificial latency, a stopped Clinic Service, and a stopped Notification Consumer. Results are stored in `docs/experiment_results.json` and summarized in `docs/final_report.md`.
 
 The complete integrated system and its failure scenarios have been verified using Docker Compose from a fresh volume.
 
@@ -255,6 +257,8 @@ The Notification Service API is exposed on host port `8002`.
 
 The Notification Consumer uses the same Docker image as the Notification Service API and runs the consumer process.
 
+The application services do not use fixed `container_name` values, so an additional stateless Queue Service copy can be started on another host port, for example `docker compose run --rm --no-deps -d -p 8011:8001 queue_service`, while sharing the same `queue_db` and PostgreSQL advisory locks. The `outbox_publisher` uses `FOR UPDATE SKIP LOCKED` and the Notification Consumer relies on the unique `event_id`, so both workers can also be scaled.
+
 The Queue Service waits for the Clinic Service healthcheck to pass, and all application services wait for their migration job to complete successfully.
 
 Mailpit exposes SMTP on host port `1025` and its web interface on host port `8025`. The Notification Consumer uses `NOTIFICATION_CHANNEL=email` with `SMTP_HOST=mailpit` and `SMTP_PORT=1025`.
@@ -278,6 +282,8 @@ Alembic migrations, healthchecks, and explicit startup ordering make deployments
 This architecture improves separation of responsibilities, data consistency, maintainability, and fault tolerance.
 
 ## 11. Architecture Diagram
+
+The rendered architecture diagram is saved as `docs/architecture_diagram.png` and embedded in the final report.
 
 ```mermaid
 flowchart TD

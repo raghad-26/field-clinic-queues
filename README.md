@@ -47,7 +47,7 @@ Responsible for:
 - Processing booking, cancellation, and patient-calling notifications.
 - Storing notifications in PostgreSQL.
 - Delivering notifications through email (Mailpit SMTP in Docker Compose) or console fallback.
-- Exposing stored notifications through a REST API.
+- Exposing stored notifications through a REST API with Pydantic response models.
 - Handling message failures, retries, and dead-letter messages.
 
 ### Shared Infrastructure
@@ -86,7 +86,7 @@ The Queue Service has been implemented using Python, FastAPI, and SQLAlchemy.
 - Assign unique turn numbers within each clinic and date.
 - Prevent duplicate patient bookings.
 - Support idempotent booking requests.
-- Validate clinic existence and active status through the Clinic Service.
+- Validate clinic existence and active status through the Clinic Service with a bounded timeout, retries with exponential backoff, and a retry budget.
 - Validate that the clinic is open on the requested weekday using the Clinic Service working-hours API.
 - For same-day bookings, verify that the current time is inside the clinic working hours.
 - Reject bookings with dates in the past.
@@ -310,6 +310,16 @@ http://localhost:15673
 
 Use the RabbitMQ credentials configured in `compose.yaml`.
 
+### Running a Second Copy of a Service
+
+The application services are stateless and share the service databases. Because the application services do not use fixed `container_name` values, an extra Queue Service copy can be started on another host port while the main stack is running:
+
+```bash
+docker compose run --rm --no-deps -d -p 8011:8001 queue_service
+```
+
+The extra copy uses the same `queue_db`, Clinic Service, advisory locks, and idempotency records as the main instance. Stop it with `docker stop <container-name>` (or use `docker compose run` without `-d` in a separate terminal and press Ctrl+C). The `outbox_publisher` and `notification_consumer` can also be scaled because the publisher uses `FOR UPDATE SKIP LOCKED` and notifications have a unique `event_id`.
+
 **Note:** The Docker Compose configuration runs the complete integrated system: PostgreSQL, RabbitMQ, Mailpit, Queue Service, Clinic Service, Outbox Publisher, Notification Service API, Notification Consumer, and the one-time migration services `clinic_migrate`, `queue_migrate`, and `notification_migrate`.
 
 ### Automated End-to-End Check
@@ -322,6 +332,21 @@ python scripts/e2e_check.py
 
 The script checks service health, clinic management, working-hours validation, booking validation, idempotency, queue operations, asynchronous notification processing, clinic names in notifications, and real email delivery through Mailpit.
 
+### Performance and Failure Experiment
+
+With the Docker Compose stack running, execute:
+
+```bash
+python scripts/experiment.py --scenario all
+```
+
+The script runs four scenarios and writes `docs/experiment_results.json`:
+
+- **normal**: 50 queue-read requests and 10 bookings under normal conditions.
+- **latency**: 50 queue-read requests with 200 ms artificial latency (`QUEUE_LATENCY_SECONDS=0.2`).
+- **clinic-down**: stops `clinic_service`, measures booking failures (HTTP 503) and queue reads, restarts the service, and retries the same idempotency keys.
+- **consumer-down**: stops `notification_consumer`, creates bookings, confirms notifications are delayed, and measures delivery after restart.
+
 ## 9. Testing and Performance
 
 ### Automated Tests
@@ -330,16 +355,16 @@ The full automated test suite completed successfully:
 
 | Test Suite | Passed Tests |
 |---|---:|
-| Queue Service | 25 |
+| Queue Service | 26 |
 | Clinic Service | 13 |
-| Notification Service | 17 |
-| **Total** | **55** |
+| Notification Service | 18 |
+| **Total** | **57** |
 
-**Overall result: 55 tests passed.**
+**Overall result: 57 tests passed.**
 
 The test run reported three warnings related to framework and test-client deprecations. They did not cause test failures.
 
-The tests cover booking, cancellation, queue management, idempotency, concurrency, Outbox event creation, clinic management, working hours validation, past-date rejection, clinic names in notifications, notification processing, email delivery, retries, dead-letter handling, and the notification API.
+The tests cover booking, cancellation, queue management, idempotency, concurrency, Outbox event creation, transient Clinic Service retry, clinic management, working hours validation, past-date rejection, clinic names in notifications, notification processing, email delivery, retries, dead-letter handling, the notification API, and OpenAPI response models.
 
 ### End-to-End Integration Testing
 
@@ -359,17 +384,18 @@ The saved automated end-to-end script `scripts/e2e_check.py` completed successfu
 
 ### Performance Testing
 
-Fifty GET requests were measured under normal conditions and with artificial latency.
+The saved experiment script `scripts/experiment.py` measured queue reads and bookings under normal and failure conditions. Results from run `7D8975` on 2026-12-21 are stored in `docs/experiment_results.json`.
 
-| Metric | Normal Conditions | 200 ms Artificial Latency |
+| Metric | Normal Queue Reads (50) | 200 ms Artificial Latency (50) |
 |---|---:|---:|
-| Total Requests | 50 | 50 |
 | Successful Requests | 50 | 50 |
-| Average Response Time | 10.44 ms | 213.34 ms |
-| P50 | 7.00 ms | 208.69 ms |
-| P95 | 11.59 ms | 211.21 ms |
+| Average Response Time | 14.26 ms | 215.08 ms |
+| P50 | 12.84 ms | 211.79 ms |
+| P95 | 24.53 ms | 226.30 ms |
 
-All 50 requests succeeded in both test conditions.
+Normal bookings (10 requests) averaged 66.96 ms with p50 52.69 ms and p95 133.20 ms.
+
+When the Clinic Service was stopped, all 20 booking requests returned HTTP 503 with p50 3332.89 ms and p95 3403.34 ms, while queue reads stayed available (10/10 HTTP 200). After restarting the Clinic Service, the same 20 idempotency keys succeeded with HTTP 201, unique consecutive turn numbers, and no duplicate bookings. When the Notification Consumer was stopped, all 10 bookings succeeded (p50 71.76 ms, p95 114.99 ms); notifications were delayed and delivered by email after the consumer restarted.
 
 ### Failure Testing
 
@@ -379,7 +405,7 @@ Pending events remained stored in PostgreSQL and were successfully published aft
 
 The Notification Consumer was stopped while bookings were created. Messages remained in RabbitMQ and were processed after the consumer restarted.
 
-The Clinic Service was stopped during a booking request. The Queue Service returned HTTP 503, and bookings succeeded again after the Clinic Service restarted.
+The Clinic Service was stopped during booking requests. The Queue Service returned HTTP 503 after a bounded timeout/retry budget, queue reads continued to work, and bookings succeeded again with the same idempotency keys after the Clinic Service restarted.
 
 Notification delivery failure was tested by simulating delivery failures. Messages moved through the retry queue and reached the dead-letter queue after three attempts.
 
@@ -422,6 +448,7 @@ field-clinic-queues/
 |   |-- Dockerfile
 |-- notification_service/
 |   |-- main.py
+|   |-- schemas.py
 |   |-- consumer.py
 |   |-- service.py
 |   |-- handlers.py
@@ -445,12 +472,15 @@ field-clinic-queues/
 |   |-- 01-create-databases.sql
 |-- scripts/
 |   |-- e2e_check.py
+|   |-- experiment.py
 |-- tests/
 |   |-- test_queue_service.py
 |   |-- test_clinic_service.py
 |   |-- test_notification_service.py
 |-- docs/
 |   |-- architecture.md
+|   |-- architecture_diagram.png
+|   |-- experiment_results.json
 |   |-- final_report.md
 |   |-- final_report.docx
 |-- compose.yaml
@@ -473,8 +503,8 @@ The Queue Service, Clinic Service, and Notification Service implementations are 
 
 The Outbox Publisher, RabbitMQ communication, Notification Consumer, retry handling, and dead-letter handling have been tested.
 
-All three services are integrated and running together using Docker Compose, with separate databases, Alembic migrations, healthchecks, working-hours enforcement, past-date validation, email notifications through Mailpit, and an automated end-to-end verification script.
+All three services are integrated and running together using Docker Compose, with separate databases, Alembic migrations, healthchecks, working-hours enforcement, past-date validation, bounded Clinic Service retries, email notifications through Mailpit, and automated end-to-end and performance/failure experiment scripts.
 
 The end-to-end workflow and failure scenarios have been verified.
 
-The remaining task is preparing the project demonstration video.
+The remaining submission task is recording the 3-5 minute demonstration video and preparing the 10-minute live presentation with a live failure demo.

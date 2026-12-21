@@ -402,6 +402,20 @@ def test_api_health_check(api_client):
     assert "Notification Service" in response.json()["message"]
 
 
+def test_openapi_documents_response_models(api_client):
+    client, _ = api_client
+    response = client.get("/openapi.json")
+
+    assert response.status_code == 200
+    schemas = response.json()["components"]["schemas"]
+    assert "NotificationResponse" in schemas
+    assert "NotificationListResponse" in schemas
+    list_schema = response.json()["paths"]["/notifications"]["get"]
+    assert list_schema["responses"]["200"]["content"][
+        "application/json"
+    ]["schema"]["$ref"].endswith("/NotificationListResponse")
+
+
 def test_api_lists_filters_and_returns_notification(api_client):
     client, session_factory = api_client
 

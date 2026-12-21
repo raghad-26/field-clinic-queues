@@ -325,6 +325,38 @@ def test_booking_returns_503_when_clinic_service_unavailable(
     assert response.json()["detail"] == "Clinic Service is unavailable"
 
 
+def test_booking_retries_transient_clinic_connection_error(
+    client,
+    monkeypatch
+):
+    monkeypatch.setattr(
+        "queue_service.main.CLINIC_SERVICE_BACKOFF_SECONDS",
+        0.0
+    )
+    calls = {"count": 0}
+
+    def flaky_get(url, timeout):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise httpx.ConnectError("Temporary connection failure")
+        return fake_clinic_service_get()(url, timeout)
+
+    monkeypatch.setattr("queue_service.main.httpx.get", flaky_get)
+
+    response = client.post(
+        "/queues/book",
+        json={
+            "patient_id": "TEST_RETRY",
+            "clinic_id": "C001",
+            "booking_date": FUTURE_DATE
+        },
+        headers={"Idempotency-Key": "test-retry-001"}
+    )
+
+    assert response.status_code == 201
+    assert calls["count"] >= 2
+
+
 # Cancellation tests
 
 
