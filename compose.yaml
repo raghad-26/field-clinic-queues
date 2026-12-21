@@ -40,6 +40,7 @@ services:
     environment:
       DATABASE_URL: postgresql+psycopg2://clinic_user:clinic_dev_password@db:5432/field_clinic_db
       QUEUE_LATENCY_SECONDS: ${QUEUE_LATENCY_SECONDS:-0}
+      CLINIC_SERVICE_URL: http://clinic_service:8002
     ports:
       - "8001:8001"
     depends_on:
@@ -64,6 +65,20 @@ services:
       db:
         condition: service_healthy
       rabbitmq:
+        condition: service_healthy
+    restart: unless-stopped
+
+  clinic_service:
+    build:
+      context: .
+      dockerfile: clinic_service/Dockerfile
+    container_name: field-clinic-clinic
+    environment:
+      DATABASE_URL: postgresql+psycopg2://clinic_user:clinic_dev_password@db:5432/field_clinic_db
+    ports:
+      - "8003:8002"
+    depends_on:
+      db:
         condition: service_healthy
     restart: unless-stopped
 

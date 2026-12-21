@@ -41,9 +41,12 @@ Responsible for:
 
 Responsible for:
 
-- Managing clinic information.
+- Creating and managing clinic information.
 - Providing clinic details.
+- Retrieving active and inactive clinics.
+- Updating clinic information.
 - Managing clinic working hours.
+- Validating working-hour configurations.
 
 ### 3.3 Notification Service
 
@@ -85,7 +88,9 @@ The system uses two communication approaches:
 
 REST APIs are used to receive client requests and perform service operations.
 
-FastAPI provides the HTTP endpoints for the Queue Service.
+FastAPI provides HTTP endpoints for both the Queue Service and the Clinic Service.
+
+The Queue Service handles patient queue operations, while the Clinic Service provides endpoints for managing clinic information and working hours.
 
 ### 5.2 Asynchronous Communication
 
@@ -117,7 +122,14 @@ The Queue Service uses the following tables:
 - `idempotency_records`: Stores idempotency keys, request hashes, and saved responses.
 - `outbox_events`: Stores events waiting to be published and their publishing status.
 
-The database provides transaction support and unique constraints to protect booking data.
+The Clinic Service uses the following tables:
+
+- `clinics`: Stores clinic identifiers, names, locations, descriptions, active status, and creation timestamps.
+- `clinic_working_hours`: Stores the working hours and closed-day information for each clinic.
+
+The services use SQLAlchemy to interact with the PostgreSQL database.
+
+The database provides persistent storage, transaction support, and constraints to protect data consistency.
 
 ## 7. Consistency and Duplicate Prevention
 
@@ -140,6 +152,8 @@ When the same request is retried with the same key, the previously saved respons
 
 Reusing the same key with different booking data is rejected.
 
+The Clinic Service also enforces unique clinic identifiers and unique working-hour entries for each clinic and weekday.
+
 ## 8. Fault Tolerance and Reliability
 
 The Queue Service and Outbox Publisher implement reliability mechanisms, including:
@@ -155,6 +169,8 @@ The Queue Service and Outbox Publisher implement reliability mechanisms, includi
 
 The Outbox Publisher keeps failed events pending and retries publishing when RabbitMQ becomes available again.
 
+The Clinic Service uses database persistence and validation to maintain clinic information and working-hour consistency.
+
 Performance testing measures response times, including average latency, P50, and P95.
 
 Further integration and failure-handling verification will be completed as the remaining services are integrated.
@@ -168,19 +184,28 @@ The current Compose configuration includes:
 - PostgreSQL database.
 - RabbitMQ message broker.
 - Queue Service.
+- Clinic Service.
 - Outbox Publisher.
 
-The remaining services will be included in the integrated deployment configuration as their implementations are completed.
+The Clinic Service runs in a separate Docker container and exposes its API on host port `8003`, mapped to container port `8002`.
+
+The Queue Service is exposed on host port `8001`.
+
+The Notification Service will be added to the integrated deployment configuration after its implementation and integration are completed.
 
 ## 10. Architecture Summary
 
 The architecture separates queue management, clinic management, and notification responsibilities into independent services.
 
-The Queue Service manages booking operations and stores events transactionally.
+The Queue Service manages patient booking operations and stores events transactionally.
 
-The Outbox Publisher transfers those events to RabbitMQ, supporting asynchronous communication and reliable event publishing.
+The Clinic Service manages clinic information and working hours through REST APIs.
 
-This design improves separation of responsibilities, data consistency, and fault tolerance.
+The Outbox Publisher transfers pending events to RabbitMQ, supporting asynchronous communication and reliable event publishing.
+
+The Notification Service is designed to consume these events and process notifications.
+
+This architecture improves separation of responsibilities, data consistency, maintainability, and fault tolerance.
 
 ## 11. Architecture Diagram
 
@@ -191,7 +216,7 @@ flowchart TD
     subgraph Services[Microservices]
         Queue[Queue Service]
         Clinic[Clinic Service]
-        Notification[Notification Service]
+        Notification[Notification Service - Pending Integration]
     end
 
     subgraph Infrastructure[Shared Infrastructure]
@@ -204,7 +229,7 @@ flowchart TD
     Client -->|REST API| Clinic
 
     Queue -->|Store bookings and events| DB
-    Clinic -->|Store clinic information| DB
+    Clinic -->|Store clinic information and working hours| DB
 
     DB -->|Read pending events| Outbox
     Outbox -->|Publish events| RabbitMQ

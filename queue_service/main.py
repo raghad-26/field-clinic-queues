@@ -5,6 +5,8 @@ import os
 import time
 from datetime import date
 
+import httpx
+
 from fastapi import FastAPI, HTTPException, Depends, Header, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import func, text
@@ -31,6 +33,12 @@ QUEUE_LATENCY_SECONDS = float(
     os.getenv("QUEUE_LATENCY_SECONDS", "0")
 )
 
+# Clinic Service configuration
+CLINIC_SERVICE_URL = os.getenv(
+    "CLINIC_SERVICE_URL",
+    "http://clinic_service:8002"
+)
+
 
 class PatientBooking(BaseModel):
     patient_id: str = Field(min_length=1)
@@ -46,6 +54,59 @@ def create_outbox_event(db: Session, event_type: str, payload: dict):
     )
 
     db.add(event)
+
+
+def validate_clinic(clinic_id: str):
+    """
+    Validate that the clinic exists and is active
+    using the Clinic Service REST API.
+    """
+
+    try:
+        clinic_response = httpx.get(
+            f"{CLINIC_SERVICE_URL}/clinics/{clinic_id}",
+            timeout=3.0
+        )
+
+    except httpx.RequestError:
+        raise HTTPException(
+            status_code=503,
+            detail="Clinic Service is unavailable"
+        )
+
+    if clinic_response.status_code == 404:
+        raise HTTPException(
+            status_code=404,
+            detail="Clinic not found"
+        )
+
+    if clinic_response.status_code != 200:
+        raise HTTPException(
+            status_code=503,
+            detail="Unable to validate clinic with Clinic Service"
+        )
+
+    try:
+        clinic_data = clinic_response.json()
+    except ValueError:
+        raise HTTPException(
+            status_code=503,
+            detail="Invalid response from Clinic Service"
+        )
+
+    if not isinstance(clinic_data, dict) or "is_active" not in clinic_data:
+        raise HTTPException(
+            status_code=503,
+            detail="Invalid clinic information from Clinic Service"
+        )
+
+    if clinic_data["is_active"] is not True:
+        raise HTTPException(
+            status_code=409,
+            detail="Clinic is inactive"
+        )
+
+    return clinic_data
 
 
 def get_db():
@@ -137,6 +198,9 @@ def book_turn(
                 response.headers["Idempotent-Replayed"] = "true"
 
             else:
+
+                # Validate the clinic before creating a new booking
+                validate_clinic(booking.clinic_id)
 
                 # Serialize bookings for the same clinic and day
                 lock_key = (

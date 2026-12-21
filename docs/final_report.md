@@ -1,53 +1,68 @@
-# Field Clinic Queue Management System
+﻿# Field Clinic Queue Management System
+## Project Report – Queue Service and Clinic Service
 
 ## Course Information
 
-**Course:** نظم برمجية موزعة
+**Course:** Distributed Software Systems
 
-**Instructor:** الدكتورة إسراء فراونة
+**Instructor:** Dr. Israa Farawneh
 
 **Students:**
-- ربا عزمي عبد العزيز أبو بليمة
-- رغد عزمي عبد العزيز أبو بليمة
-- هديل السكني
+- Raghad Azmi Abdul Aziz Abu Buleima
+- Ruba Azmi Abdul Aziz Abu Buleima
+- Hadeel Al-Sakani
 
-**Submission Date:** To be completed
+**Submission Date:** December 20, 2026
 
 ---
 
 ## 1. Introduction
 
-The Field Clinic Queue Management System is a distributed system designed to manage patient queues in field clinics.
+The Field Clinic Queue Management System is a distributed application designed to organize patient queues in field clinics.
 
-The system aims to organize patient turns, reduce waiting-time confusion, prevent duplicate bookings, and support reliable communication between services.
+The system aims to simplify patient booking, reduce waiting-time confusion, prevent duplicate bookings, and support reliable communication between independent services.
 
-The project follows a microservices architecture in which each service is responsible for a specific part of the system.
+The project follows a microservices architecture. Each service is responsible for a specific part of the system and communicates with other services through defined interfaces and asynchronous events.
+
+This report documents the implementation and integration of the Queue Service and Clinic Service. The Notification Service will be documented and integrated into this report after its implementation is completed.
 
 ## 2. Project Objectives
 
 The main objectives are:
 
 - Manage patient queue bookings.
+- Manage clinic information and working hours.
 - Assign unique turn numbers within each clinic and date.
 - Prevent duplicate patient bookings.
 - Support booking cancellation and calling the next patient.
-- Provide reliable communication between distributed services.
-- Handle failures and repeated requests safely.
-- Measure service performance under normal and delayed conditions.
+- Validate clinic information before accepting new bookings.
+- Support reliable communication between distributed services.
+- Handle repeated requests safely through idempotency.
+- Support asynchronous event communication using RabbitMQ.
+- Test service functionality and integration.
 
 ## 3. System Architecture
 
-The planned system consists of three main services:
+The system is designed using a microservices architecture.
 
-1. **Queue Service:** Manages patient bookings, cancellation, and turn calling.
-2. **Clinic Service:** Manages clinic information.
-3. **Notification Service:** Processes events and handles patient notifications.
+Its planned components are:
 
-The system uses PostgreSQL for persistent data storage and RabbitMQ for asynchronous event communication.
+1. **Queue Service:** Manages patient bookings, queue retrieval, cancellation, and calling the next patient.
+2. **Clinic Service:** Manages clinic information, activation status, and working hours.
+3. **Notification Service:** Will consume system events and handle patient notifications.
+4. **PostgreSQL:** Provides persistent data storage.
+5. **RabbitMQ:** Provides asynchronous message communication.
+6. **Outbox Publisher:** Publishes events stored in the database to RabbitMQ.
 
-An Outbox Publisher is used to publish events stored in the database to RabbitMQ.
+### 3.1 Implemented Service Communication
 
-*The complete integration of all three services will be documented after implementation and verification.*
+The Queue Service communicates synchronously with the Clinic Service through HTTP requests.
+
+Before creating a new booking, the Queue Service checks the requested clinic through the Clinic Service. It verifies that the clinic exists and is active.
+
+The system also uses the Transactional Outbox Pattern and RabbitMQ for asynchronous event publishing.
+
+The Notification Service consumer and complete three-service integration remain pending.
 
 ## 4. Queue Service Implementation
 
@@ -61,6 +76,7 @@ Its main responsibilities include:
 - Calling the next waiting patient.
 - Assigning sequential turn numbers.
 - Preventing duplicate bookings.
+- Validating clinic availability through the Clinic Service.
 
 ### 4.1 REST API Endpoints
 
@@ -76,21 +92,137 @@ Its main responsibilities include:
 
 The booking endpoint requires an `Idempotency-Key` header.
 
-The service stores the request hash and original response in the database.
+The service stores the request information and original response in the database.
 
-If the same request is repeated with the same key, the service returns the previously stored response instead of creating another booking.
+When the same request is repeated with the same key, the service returns the previously stored response instead of creating another booking.
 
-If the same key is reused with different request data, the service rejects the request.
+Reusing the same key with different request data is rejected.
+
+This mechanism protects the system against duplicate bookings caused by repeated requests.
 
 ### 4.3 Concurrency Control
 
-The service uses PostgreSQL transactions and database constraints to protect booking operations.
+The Queue Service uses PostgreSQL transactions and database constraints to protect booking operations.
 
 Unique constraints prevent duplicate turn numbers for the same clinic and date and prevent the same patient from booking twice in the same clinic on the same date.
 
 Database locking helps coordinate concurrent booking requests.
 
-## 5. Asynchronous Communication
+## 5. Clinic Service Implementation
+
+The Clinic Service was implemented using Python, FastAPI, Pydantic, and SQLAlchemy.
+
+It is responsible for managing clinic information independently from the Queue Service.
+
+Its main features include:
+
+- Creating new clinics.
+- Listing registered clinics.
+- Retrieving clinic details.
+- Updating clinic information.
+- Activating and deactivating clinics.
+- Adding and updating clinic working hours.
+- Retrieving clinic working hours.
+
+### 5.1 REST API Endpoints
+
+| Method | Endpoint | Description |
+|---|---|---|
+| GET | `/` | Service health check |
+| POST | `/clinics` | Create a clinic |
+| GET | `/clinics` | List clinics |
+| GET | `/clinics/{clinic_id}` | Retrieve clinic details |
+| PATCH | `/clinics/{clinic_id}` | Update clinic information |
+| POST | `/clinics/{clinic_id}/working-hours` | Add or update working hours |
+| GET | `/clinics/{clinic_id}/working-hours` | Retrieve working hours |
+
+### 5.2 Database Design
+
+The Clinic Service uses two main database models:
+
+**Clinic**
+- Internal database ID.
+- Unique clinic identifier.
+- Clinic name.
+- Location.
+- Description.
+- Active status.
+- Creation timestamp.
+
+**ClinicWorkingHours**
+- Clinic reference.
+- Weekday.
+- Opening time.
+- Closing time.
+- Closed-day status.
+
+A clinic can have multiple working-hours records. The relationship uses a foreign key and a uniqueness constraint for each clinic and weekday.
+
+### 5.3 Registered Clinics
+
+Two clinics were created and verified:
+
+| Clinic ID | Clinic Name | Location | Status |
+|---|---|---|---|
+| CLINIC001 | Central Health Clinic - Updated | Main Area - Updated | Active |
+| CLINIC002 | Community Health Clinic | Secondary Area | Active |
+
+Working hours were also registered and retrieved successfully for both clinics.
+
+## 6. Queue Service and Clinic Service Integration
+
+The two implemented services were integrated and tested using Docker Compose.
+
+The Queue Service communicates with the Clinic Service using the internal Docker network.
+
+The Clinic Service URL is configured through the `CLINIC_SERVICE_URL` environment variable.
+
+### 6.1 Clinic Validation Workflow
+
+When a patient submits a new booking:
+
+1. The Queue Service receives the booking request.
+2. It checks whether the request is an idempotent replay.
+3. For a new request, it sends an HTTP request to the Clinic Service.
+4. The Clinic Service returns the clinic information.
+5. The Queue Service checks the clinic's existence and active status.
+6. If the clinic is valid and active, the booking process continues.
+7. If the clinic does not exist, the Queue Service returns HTTP 404.
+8. If the clinic is inactive, the Queue Service returns HTTP 409.
+9. If the Clinic Service cannot be reached, the Queue Service returns HTTP 503.
+
+Previously stored idempotent responses can be replayed without repeating the clinic validation request.
+
+### 6.2 Integration Verification
+
+The following integration scenarios were verified:
+
+| Scenario | Result |
+|---|---|
+| Queue Service successfully contacts Clinic Service | HTTP 200 |
+| Booking for CLINIC001 | HTTP 201 |
+| Repeating the same booking with the same idempotency key | Original booking returned; no duplicate created |
+| Booking for an unknown clinic | HTTP 404 |
+| Booking for CLINIC002 | HTTP 201 |
+| Independent turn numbering for the two clinics | Verified |
+
+The two clinics were also confirmed to maintain independent queue numbering.
+
+### 6.3 Docker Compose Deployment
+
+The project uses Docker Compose to run its main infrastructure and services.
+
+The verified running components include:
+
+- Queue Service.
+- Clinic Service.
+- PostgreSQL database.
+- RabbitMQ.
+- Outbox Publisher.
+
+The Queue Service and Clinic Service were rebuilt and run successfully. Communication between the two services was verified from inside the Queue Service container.
+
+## 7. Asynchronous Communication
 
 The system uses the Transactional Outbox Pattern.
 
@@ -100,22 +232,33 @@ The Outbox Publisher reads pending events and publishes them to RabbitMQ.
 
 This approach helps prevent events from being lost when the message broker is temporarily unavailable.
 
-The Notification Service consumer and complete end-to-end integration will be documented after verification.
+The following event types were verified:
 
-## 6. Testing and Results
+- `booking_created`
+- `booking_cancelled`
+- `patient_called`
 
-### 6.1 Automated Tests
+The Notification Service consumer and end-to-end notification delivery will be documented after implementation and testing.
 
-The Queue Service automated test suite completed with:
+## 8. Testing and Results
 
-- **16 tests passed**
-- **1 warning**
+### 8.1 Automated Tests
 
-The warning concerned a Starlette/httpx deprecation notice and did not cause test failure.
+The current automated test suite completed successfully:
 
-### 6.2 Performance Testing
+| Test Suite | Passed Tests |
+|---|---:|
+| Queue Service | 19 |
+| Clinic Service | 13 |
+| **Total** | **32** |
 
-Fifty GET requests were measured under two conditions.
+**Overall result: 32 tests passed.**
+
+The test run reported three warnings related to framework and test-client deprecations. They did not cause test failures.
+
+### 8.2 Queue Service Performance Testing
+
+The following previously recorded Queue Service performance results are included:
 
 | Metric | Normal Conditions | 200 ms Artificial Latency |
 |---|---:|---:|
@@ -125,56 +268,62 @@ Fifty GET requests were measured under two conditions.
 | P50 | 7.00 ms | 208.69 ms |
 | P95 | 11.59 ms | 211.21 ms |
 
-The results show that the Queue Service handled all 50 requests successfully in both conditions. Artificial latency increased response times as expected.
+All 50 requests succeeded in both conditions. Artificial latency increased response times as expected.
 
-### 6.3 Multi-Instance Testing
+These measurements describe the Queue Service performance test, not a performance benchmark of the complete integrated system.
+
+### 8.3 Multi-Instance Testing
 
 Two Queue Service instances were tested using the same PostgreSQL database.
 
 Concurrent booking requests received different turn numbers.
 
-Cross-instance idempotency was also tested: repeating the same request through another instance returned the original booking instead of creating a duplicate.
+Cross-instance idempotency was also tested. Repeating the same request through another instance returned the original booking instead of creating a duplicate.
 
-### 6.4 Outbox and RabbitMQ Testing
+### 8.4 Outbox and RabbitMQ Testing
 
 The Outbox Publisher was tested with RabbitMQ.
 
 Events were successfully published after the broker became available again.
 
-The following event types were verified:
+The event types `booking_created`, `booking_cancelled`, and `patient_called` were verified.
 
-- `booking_created`
-- `booking_cancelled`
-- `patient_called`
+Notification consumption remains pending.
 
-Notification consumption remains to be verified.
+## 9. Team Responsibilities
 
-## 7. Team Responsibilities
-
-| Team Member / Role | Responsibility |
+| Team Member | Responsibility |
 |---|---|
-| رغد عزمي عبد العزيز أبو بليمة | Queue Service |
-| ربا عزمي عبد العزيز أبو بليمة | Clinic Service |
-| هديل السكني | Notification Service |
-| All team members | Integration, testing, documentation, and presentation |
+| Raghad Azmi Abdul Aziz Abu Buleima | Queue Service |
+| Ruba Azmi Abdul Aziz Abu Buleima | Clinic Service |
+| Hadeel Al-Sakani | Notification Service |
+| All team members | System integration, testing, documentation, and presentation |
 
-## 8. Remaining Work
+## 10. Remaining Work
 
-The following work must be completed before final submission:
+The following tasks remain before the final project submission:
 
-- Complete and verify the Clinic Service.
-- Complete and verify the Notification Service consumer.
-- Test communication between all three services.
-- Verify the complete Docker Compose deployment.
-- Perform an end-to-end scenario involving all services.
-- Complete failure testing and document the results.
-- Finalize the architecture diagram and API documentation.
-- Record the project demonstration video.
+- Complete the Notification Service implementation.
+- Integrate the Notification Service with RabbitMQ.
+- Verify that notifications are processed from published events.
+- Test the complete workflow across all three services.
+- Perform final end-to-end and failure testing.
+- Update the architecture diagram and API documentation.
+- Add Notification Service test results.
+- Record the final project demonstration.
 
-## 9. Conclusion
+The Queue Service, Clinic Service, and their direct integration have already been implemented and verified.
 
-The Queue Service provides the core functionality for managing patient queues in the Field Clinic Queue Management System.
+## 11. Conclusion
 
-The implementation demonstrates REST API development, persistent storage, idempotent operations, concurrency control, asynchronous event publishing, and performance testing.
+The Field Clinic Queue Management System demonstrates a microservices-based approach to managing patient queues in field clinics.
 
-The final system conclusions will be updated after the remaining services and full system integration have been completed.
+The Queue Service provides booking management, idempotency, concurrency control, and queue operations.
+
+The Clinic Service independently manages clinic information and working hours.
+
+The integration between these two services enables the Queue Service to validate clinic information before accepting new bookings.
+
+The project also demonstrates persistent storage using PostgreSQL and asynchronous event publishing using the Transactional Outbox Pattern and RabbitMQ.
+
+The final report will be extended after the Notification Service is implemented and the complete three-service system is integrated and tested.
