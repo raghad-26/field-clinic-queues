@@ -6,7 +6,7 @@ from sqlalchemy.orm import declarative_base, sessionmaker
 
 DATABASE_URL = os.getenv(
     "DATABASE_URL",
-    "postgresql+psycopg2://clinic_user:clinic_dev_password@localhost:5432/field_clinic_db"
+    "postgresql+psycopg2://clinic_user:clinic_dev_password@localhost:5432/queue_db"
 )
 
 engine = create_engine(

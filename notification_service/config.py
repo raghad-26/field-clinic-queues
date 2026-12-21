@@ -3,7 +3,7 @@ import os
 
 DATABASE_URL = os.getenv(
     "DATABASE_URL",
-    "postgresql+psycopg2://clinic_user:clinic_dev_password@localhost:5432/field_clinic_db"
+    "postgresql+psycopg2://clinic_user:clinic_dev_password@localhost:5432/notification_db"
 )
 
 RABBITMQ_HOST = os.getenv("RABBITMQ_HOST", "localhost")
@@ -24,4 +24,12 @@ MAX_RETRY_ATTEMPTS = int(
 )
 RETRY_DELAY_MS = int(
     os.getenv("NOTIFICATION_RETRY_DELAY_MS", "5000")
+)
+
+NOTIFICATION_CHANNEL = os.getenv("NOTIFICATION_CHANNEL", "console")
+SMTP_HOST = os.getenv("SMTP_HOST", "localhost")
+SMTP_PORT = int(os.getenv("SMTP_PORT", "1025"))
+SMTP_FROM = os.getenv(
+    "SMTP_FROM",
+    "clinic-notifications@fieldclinic.local"
 )

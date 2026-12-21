@@ -23,6 +23,7 @@ class Notification(Base):
     booking_id = Column(Integer, nullable=True)
     patient_id = Column(String(100), nullable=False)
     clinic_id = Column(String(100), nullable=False)
+    clinic_name = Column(String(150), nullable=True)
     booking_date = Column(Date, nullable=True)
     turn_number = Column(Integer, nullable=True)
 

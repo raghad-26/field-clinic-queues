@@ -37,6 +37,7 @@ def serialize_notification(notification):
         "booking_id": notification.booking_id,
         "patient_id": notification.patient_id,
         "clinic_id": notification.clinic_id,
+        "clinic_name": notification.clinic_name,
         "booking_date": (
             notification.booking_date.isoformat()
             if notification.booking_date

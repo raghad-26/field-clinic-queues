@@ -7,3 +7,4 @@ pika
 pydantic
 pytest
 httpx
+alembic

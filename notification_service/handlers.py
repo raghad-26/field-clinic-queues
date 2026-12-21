@@ -64,26 +64,27 @@ def parse_booking_date(value):
 
 def build_message(event_type, payload):
     clinic_id = payload["clinic_id"]
+    clinic_label = payload.get("clinic_name") or clinic_id
     patient_id = payload["patient_id"]
     turn_number = payload.get("turn_number")
     booking_date = payload.get("booking_date", "")
 
     if event_type == "booking_created":
         return (
-            f"تم تأكيد حجزك في العيادة {clinic_id} بتاريخ {booking_date}. "
+            f"تم تأكيد حجزك في العيادة {clinic_label} بتاريخ {booking_date}. "
             f"رقم دورك هو {turn_number} يا {patient_id}."
         )
 
     if event_type == "booking_cancelled":
         return (
-            f"تم إلغاء حجزك في العيادة {clinic_id} بتاريخ {booking_date} "
+            f"تم إلغاء حجزك في العيادة {clinic_label} بتاريخ {booking_date} "
             f"(رقم الدور {turn_number}) يا {patient_id}."
         )
 
     if event_type == "patient_called":
         return (
             f"حان دورك يا {patient_id}! رقم دورك {turn_number} "
-            f"في العيادة {clinic_id}. الرجاء التوجه إلى العيادة."
+            f"في العيادة {clinic_label}. الرجاء التوجه إلى العيادة."
         )
 
     raise InvalidEventError(

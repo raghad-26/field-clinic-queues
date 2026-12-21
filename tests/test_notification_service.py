@@ -1,4 +1,5 @@
 import json
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -6,9 +7,10 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from notification_service import config
+from notification_service import config, delivery
 from notification_service.consumer import process_message
 from notification_service.database import Base
+from notification_service.delivery import DeliveryError
 from notification_service.main import app, get_db
 from notification_service.models import Notification
 
@@ -450,3 +452,144 @@ def test_api_lists_filters_and_returns_notification(api_client):
 
     missing = client.get("/notifications/9999")
     assert missing.status_code == 404
+
+
+def test_notification_uses_clinic_name_when_present(db_session):
+    channel = FakeChannel()
+    event = make_event(
+        event_id=23,
+        clinic_name="Clinic A"
+    )
+
+    outcome = process_message(
+        channel,
+        to_body(event),
+        db=db_session,
+        sender=lambda notification: "console"
+    )
+
+    assert outcome == "processed"
+    notification = db_session.query(Notification).one()
+    assert notification.clinic_id == "C001"
+    assert notification.clinic_name == "Clinic A"
+    assert "Clinic A" in notification.message
+    assert "C001" not in notification.message
+
+
+def test_notification_message_falls_back_to_clinic_id(db_session):
+    channel = FakeChannel()
+
+    outcome = process_message(
+        channel,
+        to_body(make_event(event_id=24)),
+        db=db_session,
+        sender=lambda notification: "console"
+    )
+
+    assert outcome == "processed"
+    notification = db_session.query(Notification).one()
+    assert notification.clinic_name is None
+    assert "C001" in notification.message
+
+
+def test_email_delivery_channel(monkeypatch):
+    sent_messages = []
+
+    class FakeSMTP:
+        def __init__(self, host, port, timeout=None):
+            self.host = host
+            self.port = port
+            self.timeout = timeout
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def send_message(self, message):
+            sent_messages.append((self.host, self.port, message))
+
+    monkeypatch.setenv("NOTIFICATION_CHANNEL", "email")
+    monkeypatch.setenv("SMTP_HOST", "mailpit")
+    monkeypatch.setenv("SMTP_PORT", "1025")
+    monkeypatch.setenv("SMTP_FROM", "clinic@test.local")
+    monkeypatch.setenv("NOTIFICATION_SIMULATE_FAILURE", "false")
+    monkeypatch.setattr("notification_service.delivery.smtplib.SMTP", FakeSMTP)
+
+    notification = SimpleNamespace(
+        event_id=31,
+        event_type="booking_created",
+        patient_id="PAT001",
+        clinic_id="C001",
+        clinic_name="Clinic A",
+        turn_number=3,
+        message="تم تأكيد حجزك"
+    )
+
+    channel = delivery.send_notification(notification)
+
+    assert channel == "email"
+    assert len(sent_messages) == 1
+    host, port, message = sent_messages[0]
+    assert host == "mailpit"
+    assert port == 1025
+    assert message["To"] == "PAT001@fieldclinic.local"
+    assert message["From"] == "clinic@test.local"
+    assert "booking_created" in message["Subject"]
+    assert "تم تأكيد حجزك" in message.get_content()
+
+
+def test_email_delivery_uses_patient_id_if_it_is_an_email(monkeypatch):
+    sent_messages = []
+
+    class FakeSMTP:
+        def __init__(self, host, port, timeout=None):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def send_message(self, message):
+            sent_messages.append(message)
+
+    monkeypatch.setenv("NOTIFICATION_CHANNEL", "email")
+    monkeypatch.setattr("notification_service.delivery.smtplib.SMTP", FakeSMTP)
+
+    notification = SimpleNamespace(
+        event_id=32,
+        event_type="patient_called",
+        patient_id="patient@example.com",
+        clinic_id="C001",
+        clinic_name=None,
+        turn_number=1,
+        message="حان دورك"
+    )
+
+    assert delivery.send_notification(notification) == "email"
+    assert sent_messages[0]["To"] == "patient@example.com"
+
+
+def test_email_delivery_failure_raises_delivery_error(monkeypatch):
+    class FailingSMTP:
+        def __init__(self, host, port, timeout=None):
+            raise OSError("SMTP server unavailable")
+
+    monkeypatch.setenv("NOTIFICATION_CHANNEL", "email")
+    monkeypatch.setattr("notification_service.delivery.smtplib.SMTP", FailingSMTP)
+
+    notification = SimpleNamespace(
+        event_id=33,
+        event_type="booking_created",
+        patient_id="PAT001",
+        clinic_id="C001",
+        clinic_name=None,
+        turn_number=1,
+        message="تم تأكيد حجزك"
+    )
+
+    with pytest.raises(DeliveryError, match="SMTP server unavailable"):
+        delivery.send_notification(notification)

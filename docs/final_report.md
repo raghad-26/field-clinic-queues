@@ -24,7 +24,7 @@ The system aims to simplify patient booking, reduce waiting-time confusion, prev
 
 The project follows a microservices architecture. Each service is responsible for a specific part of the system and communicates with other services through defined interfaces and asynchronous events.
 
-This report documents the implementation and integration of the Queue Service, the Clinic Service, and the Notification Service, including the complete end-to-end workflow and failure testing.
+This report documents the implementation and integration of the Queue Service, the Clinic Service, and the Notification Service, including the complete end-to-end workflow, database migrations, working-hours validation, email notifications, and failure testing.
 
 ## 2. Project Objectives
 
@@ -36,12 +36,14 @@ The main objectives are:
 - Prevent duplicate patient bookings.
 - Support booking cancellation and calling the next patient.
 - Validate clinic information before accepting new bookings.
+- Enforce clinic working hours and reject closed-day or past-date bookings.
 - Support reliable communication between distributed services.
 - Handle repeated requests safely through idempotency.
 - Support asynchronous event communication using RabbitMQ.
 - Process events and deliver patient notifications reliably.
-- Handle message failures and retries safely.
-- Test service functionality, integration, and failure scenarios.
+- Deliver real notification emails through SMTP and handle message failures and retries safely.
+- Use separate databases and Alembic migrations for each service.
+- Test service functionality, integration, and failure scenarios with an automated end-to-end script.
 
 ## 3. System Architecture
 
@@ -51,18 +53,20 @@ Its components are:
 
 1. **Queue Service:** Manages patient bookings, queue retrieval, cancellation, and calling the next patient.
 2. **Clinic Service:** Manages clinic information, activation status, and working hours.
-3. **Notification Service:** Consumes system events, stores notifications, and exposes them through a REST API.
-4. **PostgreSQL:** Provides persistent data storage.
+3. **Notification Service:** Consumes system events, stores notifications, delivers them, and exposes them through a REST API.
+4. **PostgreSQL:** Provides persistent data storage using a separate database for each service.
 5. **RabbitMQ:** Provides asynchronous message communication.
-6. **Outbox Publisher:** Publishes events stored in the database to RabbitMQ.
+6. **Mailpit:** Provides a local SMTP server and web inbox for real email notification delivery.
+7. **Outbox Publisher:** Publishes events stored in the database to RabbitMQ.
+8. **Alembic Migrations:** Manage the database schema for each service before application startup.
 
 ### 3.1 Implemented Service Communication
 
 The Queue Service communicates synchronously with the Clinic Service through HTTP requests.
 
-Before creating a new booking, the Queue Service checks the requested clinic through the Clinic Service. It verifies that the clinic exists and is active.
+Before creating a new booking, the Queue Service checks the requested clinic through the Clinic Service. It verifies that the clinic exists and is active. It then requests the clinic working hours and verifies that the requested weekday is open. For same-day bookings, the Queue Service also checks that the current time is inside the clinic working hours. Bookings with dates in the past are rejected before the Clinic Service is contacted.
 
-The system also uses the Transactional Outbox Pattern and RabbitMQ for asynchronous event communication. The Outbox Publisher reads events from the database and publishes them to RabbitMQ. The Notification Consumer reads events from RabbitMQ, stores notifications in the database, and exposes them through the Notification Service API.
+The system also uses the Transactional Outbox Pattern and RabbitMQ for asynchronous event communication. The Outbox Publisher reads events from the database and publishes them to RabbitMQ. The Notification Consumer reads events from RabbitMQ, stores notifications in the database, delivers emails through Mailpit SMTP, and exposes notifications through the Notification Service API.
 
 ## 4. Queue Service Implementation
 
@@ -77,6 +81,9 @@ Its main responsibilities include:
 - Assigning sequential turn numbers.
 - Preventing duplicate bookings.
 - Validating clinic availability through the Clinic Service.
+- Validating clinic working hours through the Clinic Service.
+- Rejecting bookings on closed days, clinics without configured working hours, same-day bookings outside working hours, and past dates.
+- Storing the clinic name with each booking and including it in event payloads.
 
 ### 4.1 REST API Endpoints
 
@@ -182,14 +189,18 @@ The Clinic Service URL is configured through the `CLINIC_SERVICE_URL` environmen
 When a patient submits a new booking:
 
 1. The Queue Service receives the booking request.
-2. It checks whether the request is an idempotent replay.
-3. For a new request, it sends an HTTP request to the Clinic Service.
-4. The Clinic Service returns the clinic information.
-5. The Queue Service checks the clinic's existence and active status.
-6. If the clinic is valid and active, the booking process continues.
-7. If the clinic does not exist, the Queue Service returns HTTP 404.
-8. If the clinic is inactive, the Queue Service returns HTTP 409.
-9. If the Clinic Service cannot be reached, the Queue Service returns HTTP 503.
+2. It rejects the request with HTTP 400 if the booking date is in the past.
+3. It checks whether the request is an idempotent replay.
+4. For a new request, it sends an HTTP request to the Clinic Service.
+5. The Clinic Service returns the clinic information.
+6. The Queue Service checks the clinic's existence and active status.
+7. The Queue Service requests the clinic working hours from the Clinic Service.
+8. It checks that the requested weekday is configured as an open day and, for same-day bookings, that the current time is inside the working hours.
+9. If the clinic is valid and active and the working hours allow the booking, the booking process continues.
+10. If the clinic does not exist, the Queue Service returns HTTP 404.
+11. If the clinic is inactive, the Queue Service returns HTTP 409.
+12. If the clinic is closed on that day or currently outside working hours, the Queue Service returns HTTP 409.
+13. If the Clinic Service cannot be reached, the Queue Service returns HTTP 503.
 
 Previously stored idempotent responses can be replayed without repeating the clinic validation request.
 
@@ -204,7 +215,11 @@ The following integration scenarios were verified:
 | Repeating the same booking with the same idempotency key | Original booking returned; no duplicate created |
 | Booking for an unknown clinic | HTTP 404 |
 | Booking for CLINIC002 | HTTP 201 |
+| Booking on a closed working day | HTTP 409 |
+| Booking for a clinic without working hours | HTTP 409 |
+| Booking with a date in the past | HTTP 400 |
 | Independent turn numbering for the two clinics | Verified |
+| Clinic name included in booking response and event payload | Verified |
 
 The two clinics were also confirmed to maintain independent queue numbering.
 
@@ -218,12 +233,15 @@ The verified running components include:
 - Clinic Service.
 - Notification Service API.
 - Notification Consumer.
-- PostgreSQL database.
+- PostgreSQL database with separate databases per service.
 - RabbitMQ.
+- Mailpit SMTP server and web inbox.
 - Outbox Publisher.
-- One-time Queue database initialization service (`queue_db_init`).
+- One-time Alembic migration services (`clinic_migrate`, `queue_migrate`, `notification_migrate`).
 
 The Queue Service and Clinic Service were rebuilt and run successfully. Communication between the two services was verified from inside the Queue Service container.
+
+The Compose stack includes healthchecks for PostgreSQL, RabbitMQ, Mailpit, the Queue Service, the Clinic Service, and the Notification Service. The Queue Service waits for the Clinic Service healthcheck, and all application services wait for their migration job to complete successfully. The complete stack was verified from a fresh PostgreSQL volume.
 
 ## 7. Notification Service Implementation
 
@@ -232,7 +250,7 @@ The Notification Service was implemented using Python, FastAPI, Pydantic, SQLAlc
 The service consists of two components that use the same Docker image:
 
 1. **Notification Service API:** A FastAPI service that exposes stored notifications on port `8002`.
-2. **Notification Consumer:** A background process that consumes events from RabbitMQ, stores notifications, and simulates notification delivery.
+2. **Notification Consumer:** A background process that consumes events from RabbitMQ, stores notifications, and delivers them through email or the console channel.
 
 ### 7.1 Main Features
 
@@ -240,8 +258,9 @@ The service consists of two components that use the same Docker image:
 - Processing the event types `booking_created`, `booking_cancelled`, and `patient_called`.
 - Validating event messages and routing invalid messages to a dead-letter queue.
 - Preventing duplicate notifications using the unique event identifier.
-- Storing notification details and delivery status in PostgreSQL.
-- Simulating notification delivery through the console and logs.
+- Storing notification details, clinic name, delivery channel, and delivery status in PostgreSQL.
+- Using the clinic name in notification messages when available, with fallback to the clinic identifier.
+- Delivering notifications through email via SMTP (Mailpit in Docker Compose) with a console fallback channel.
 - Retrying failed deliveries using a delayed retry queue.
 - Moving messages to a dead-letter queue after repeated failures.
 - Exposing notifications through a REST API with filtering support.
@@ -253,17 +272,22 @@ For each message received from RabbitMQ, the consumer:
 1. Decodes and validates the JSON message.
 2. Rejects unsupported event types and missing required fields.
 3. Checks whether the `event_id` was already processed.
-4. Builds the notification message based on the event type.
+4. Builds the notification message based on the event type and clinic name.
 5. Stores the notification in the `notifications` table.
-6. Calls the simulated delivery function.
-7. Marks the notification as `sent` and records the delivery timestamp.
+6. Calls the configured delivery function.
+7. Marks the notification as `sent` and records the delivery channel and timestamp.
 8. Acknowledges the message after successful processing.
 
 The `booking_created` payload uses `id` as the booking identifier, while `booking_cancelled` and `patient_called` use `booking_id`. Both formats are normalized into the `booking_id` column.
 
 ### 7.3 Notification Delivery and Retry Handling
 
-Notification delivery is simulated through a dedicated delivery function that writes the notification to the console and logs. The notification record is stored in PostgreSQL, and the delivery channel can be replaced later without changing the processing logic.
+Notification delivery uses a dedicated delivery function with two channels:
+
+- **Email channel (`NOTIFICATION_CHANNEL=email`):** Sends a real email through SMTP using Python's `smtplib` and `EmailMessage`. In Docker Compose, the consumer sends emails to Mailpit (`mailpit:1025`), and the emails can be viewed in the Mailpit web interface at `http://localhost:8025`. Recipients are `<patient_id>@fieldclinic.local` unless the patient identifier is already an email address.
+- **Console channel (`NOTIFICATION_CHANNEL=console`):** Writes the notification to the console and application logs.
+
+The notification record is stored in PostgreSQL, and the delivery channel can be changed without changing the processing logic.
 
 Notification statuses include:
 
@@ -292,7 +316,7 @@ The list endpoint supports filtering by `patient_id`, `clinic_id`, `status`, and
 
 ### 7.5 Database Design
 
-The Notification Service uses one main table:
+The Notification Service uses one main table in the dedicated `notification_db` database:
 
 **notifications**
 - Internal database ID.
@@ -301,6 +325,7 @@ The Notification Service uses one main table:
 - Booking identifier.
 - Patient identifier.
 - Clinic identifier.
+- Clinic name.
 - Booking date.
 - Turn number.
 - Delivery channel.
@@ -323,7 +348,9 @@ The Outbox Publisher reads pending events and publishes them to RabbitMQ.
 
 The publisher uses the durable topic exchange `clinic.events` and the durable queue `clinic.notifications`.
 
-The Notification Consumer reads events from the queue, stores notifications in the `notifications` table, and acknowledges the messages.
+Event payloads include the clinic name in addition to the clinic identifier, so notification messages can show the clinic name directly.
+
+The Notification Consumer reads events from the queue, stores notifications in the `notifications` table, delivers emails through Mailpit, and acknowledges the messages.
 
 This approach helps prevent events from being lost when the message broker is temporarily unavailable.
 
@@ -333,7 +360,7 @@ The following event types were verified end-to-end:
 - `booking_cancelled`
 - `patient_called`
 
-The complete asynchronous workflow was verified: each queue operation created an Outbox event, the Outbox Publisher published it to RabbitMQ, the Notification Consumer stored the notification, and the Notification Service API returned the stored notification.
+The complete asynchronous workflow was verified: each queue operation created an Outbox event, the Outbox Publisher published it to RabbitMQ, the Notification Consumer stored the notification and delivered an email, and the Notification Service API returned the stored notification.
 
 ## 9. Testing and Results
 
@@ -343,16 +370,18 @@ The current automated test suite completed successfully:
 
 | Test Suite | Passed Tests |
 |---|---:|
-| Queue Service | 19 |
+| Queue Service | 25 |
 | Clinic Service | 13 |
-| Notification Service | 12 |
-| **Total** | **44** |
+| Notification Service | 17 |
+| **Total** | **55** |
 
-**Overall result: 44 tests passed.**
+**Overall result: 55 tests passed.**
 
 The test run reported three warnings related to framework and test-client deprecations. They did not cause test failures.
 
-The Notification Service tests cover event processing, idempotency, invalid messages, retry scheduling, dead-letter handling, and the notification API.
+The Queue Service tests cover booking, cancellation, queue management, idempotency, concurrency, Outbox events, working-hours validation, closed days, missing working hours, same-day outside-hours rejection, past-date rejection, and clinic names.
+
+The Notification Service tests cover event processing, idempotency, invalid messages, retry scheduling, dead-letter handling, email delivery, clinic-name messages, and the notification API.
 
 ### 9.2 Queue Service Performance Testing
 
@@ -386,27 +415,31 @@ Events were successfully published after the broker became available again.
 
 The event types `booking_created`, `booking_cancelled`, and `patient_called` were verified.
 
-Notification consumption was verified end-to-end. Events were consumed by the Notification Consumer, stored in PostgreSQL, and returned by the Notification Service API.
+Notification consumption was verified end-to-end. Events were consumed by the Notification Consumer, stored in PostgreSQL, delivered as emails to Mailpit, and returned by the Notification Service API.
 
 The Notification Consumer was also stopped while bookings were created. Messages remained in RabbitMQ and were processed successfully after the consumer restarted.
 
 ### 9.5 End-to-End Integration Testing
 
-The complete system was tested from a clean Docker Compose deployment. The verification covered:
+The complete system was tested from a clean Docker Compose deployment with a fresh PostgreSQL volume. The verification covered:
 
-- Health checks for the Queue Service, Clinic Service, and Notification Service.
+- Applying Alembic migrations for `clinic_db`, `queue_db`, and `notification_db`.
+- Automatic creation of the service databases and `field_clinic_test_db` by the database initialization script.
+- Health checks for the Queue Service, Clinic Service, Notification Service, and Mailpit.
 - Creating clinics, activating and deactivating clinics, and managing working hours.
 - Rejecting bookings for unknown or inactive clinics.
+- Rejecting bookings on closed days, for clinics without working hours, and for past dates.
 - Rejecting bookings without an idempotency key.
 - Booking turns with idempotency replay and duplicate patient protection.
 - Independent turn numbering between clinics.
 - Viewing queues, cancelling bookings, and calling the next patient.
 - Publishing events through the Outbox Publisher to RabbitMQ.
-- Consuming events and storing notifications.
-- Verifying notification event types, message content, and delivery status.
-- Filtering notifications by patient and event type.
+- Consuming events and storing notifications with clinic names.
+- Verifying notification event types, message content, delivery status, and email channel.
+- Verifying real emails delivered to Mailpit, including recipients and subjects.
+- Filtering notifications by patient, clinic, and event type.
 
-All end-to-end verification checks completed successfully.
+The saved automated end-to-end script `scripts/e2e_check.py` completed successfully with all 46 checks passing.
 
 ### 9.6 Failure Testing
 
@@ -419,6 +452,7 @@ The following failure scenarios were tested:
 | Clinic Service unavailable during booking | Queue Service returned HTTP 503; booking succeeded after Clinic Service restarted |
 | Simulated notification delivery failure | Messages used the retry queue and reached the dead-letter queue after three attempts; notification status became `dead_lettered` |
 | Invalid notification message | Message moved directly to the dead-letter queue |
+| Email delivery failure | Delivery error triggers the same retry and dead-letter handling |
 
 ## 10. Team Responsibilities
 
@@ -441,12 +475,14 @@ The following task remains before the final project submission:
 
 The Field Clinic Queue Management System demonstrates a microservices-based approach to managing patient queues in field clinics.
 
-The Queue Service provides booking management, idempotency, concurrency control, and queue operations.
+The Queue Service provides booking management, idempotency, concurrency control, working-hours validation, past-date rejection, and queue operations.
 
 The Clinic Service independently manages clinic information and working hours.
 
-The Notification Service consumes asynchronous events, stores notifications reliably, handles retries and failures, and exposes notifications through a REST API.
+The Notification Service consumes asynchronous events, stores notifications reliably, sends real emails through Mailpit SMTP, handles retries and failures, and exposes notifications through a REST API.
 
-The integration between the three services enables the Queue Service to validate clinic information before accepting new bookings and enables the Notification Service to process booking, cancellation, and patient-calling events asynchronously.
+The integration between the three services enables the Queue Service to validate clinic availability and working hours before accepting new bookings and enables the Notification Service to process booking, cancellation, and patient-calling events asynchronously.
 
-The project demonstrates persistent storage using PostgreSQL, synchronous communication between services, asynchronous event publishing using the Transactional Outbox Pattern and RabbitMQ, consumer idempotency, retry handling, dead-letter handling, and complete end-to-end integration and failure testing.
+Each service uses its own PostgreSQL database managed by Alembic migrations, and the complete stack runs with healthchecks, deterministic startup ordering, and an automated end-to-end verification script.
+
+The project demonstrates persistent storage using PostgreSQL, synchronous communication between services, asynchronous event publishing using the Transactional Outbox Pattern and RabbitMQ, consumer idempotency, retry handling, dead-letter handling, email notification delivery, database migrations, and complete end-to-end integration and failure testing.

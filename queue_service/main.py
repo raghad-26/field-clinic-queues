@@ -3,7 +3,7 @@ import hashlib
 import json
 import os
 import time
-from datetime import date
+from datetime import date, datetime, time as dt_time
 
 import httpx
 
@@ -109,6 +109,92 @@ def validate_clinic(clinic_id: str):
     return clinic_data
 
 
+def validate_working_hours(clinic_id: str, booking_date: date):
+    """
+    Validate that the clinic is open on the requested weekday using the
+    Clinic Service working-hours API. For same-day bookings, also verify
+    that the current time is inside the clinic working hours.
+    """
+    try:
+        hours_response = httpx.get(
+            f"{CLINIC_SERVICE_URL}/clinics/{clinic_id}/working-hours",
+            timeout=3.0
+        )
+    except httpx.RequestError:
+        raise HTTPException(
+            status_code=503,
+            detail="Clinic Service is unavailable"
+        )
+
+    if hours_response.status_code == 404:
+        raise HTTPException(
+            status_code=404,
+            detail="Clinic not found"
+        )
+
+    if hours_response.status_code != 200:
+        raise HTTPException(
+            status_code=503,
+            detail="Unable to validate clinic working hours"
+        )
+
+    try:
+        working_hours = hours_response.json()
+    except ValueError:
+        raise HTTPException(
+            status_code=503,
+            detail="Invalid response from Clinic Service"
+        )
+
+    if not isinstance(working_hours, list):
+        raise HTTPException(
+            status_code=503,
+            detail="Invalid working hours information from Clinic Service"
+        )
+
+    weekday = booking_date.weekday()
+    day_hours = next(
+        (
+            item
+            for item in working_hours
+            if isinstance(item, dict) and item.get("weekday") == weekday
+        ),
+        None
+    )
+
+    if day_hours is None or day_hours.get("is_closed"):
+        raise HTTPException(
+            status_code=409,
+            detail="Clinic is closed on this day"
+        )
+
+    if booking_date == date.today():
+        open_time = day_hours.get("open_time")
+        close_time = day_hours.get("close_time")
+
+        if not open_time or not close_time:
+            raise HTTPException(
+                status_code=409,
+                detail="Clinic is closed on this day"
+            )
+
+        try:
+            open_at = dt_time.fromisoformat(open_time)
+            close_at = dt_time.fromisoformat(close_time)
+        except (TypeError, ValueError):
+            raise HTTPException(
+                status_code=503,
+                detail="Invalid working hours information from Clinic Service"
+            )
+
+        current_time = datetime.now().time()
+        if current_time < open_at or current_time >= close_at:
+            raise HTTPException(
+                status_code=409,
+                detail="Clinic is currently closed"
+            )
+
+
 def get_db():
     db = SessionLocal()
     try:
@@ -142,6 +228,12 @@ def book_turn(
         raise HTTPException(
             status_code=400,
             detail="Idempotency-Key cannot be empty"
+        )
+
+    if booking.booking_date < date.today():
+        raise HTTPException(
+            status_code=400,
+            detail="Booking date cannot be in the past"
         )
 
     request_data = {
@@ -200,7 +292,11 @@ def book_turn(
             else:
 
                 # Validate the clinic before creating a new booking
-                validate_clinic(booking.clinic_id)
+                clinic_data = validate_clinic(booking.clinic_id)
+                validate_working_hours(
+                    booking.clinic_id,
+                    booking.booking_date
+                )
 
                 # Serialize bookings for the same clinic and day
                 lock_key = (
@@ -245,6 +341,7 @@ def book_turn(
                 new_booking = QueueBooking(
                     patient_id=booking.patient_id,
                     clinic_id=booking.clinic_id,
+                    clinic_name=clinic_data.get("name"),
                     booking_date=booking.booking_date,
                     turn_number=turn_number,
                     status="waiting"
@@ -257,6 +354,7 @@ def book_turn(
                     "id": new_booking.id,
                     "patient_id": new_booking.patient_id,
                     "clinic_id": new_booking.clinic_id,
+                    "clinic_name": new_booking.clinic_name,
                     "booking_date": (
                         new_booking.booking_date.isoformat()
                     ),
@@ -322,6 +420,7 @@ def get_clinic_queue(
                 "id": item.id,
                 "patient_id": item.patient_id,
                 "clinic_id": item.clinic_id,
+                "clinic_name": item.clinic_name,
                 "booking_date": item.booking_date.isoformat(),
                 "turn_number": item.turn_number,
                 "status": item.status
@@ -360,6 +459,7 @@ def cancel_booking(
             "booking_id": booking.id,
             "patient_id": booking.patient_id,
             "clinic_id": booking.clinic_id,
+            "clinic_name": booking.clinic_name,
             "booking_date": booking.booking_date.isoformat(),
             "turn_number": booking.turn_number,
             "status": booking.status
@@ -405,6 +505,7 @@ def call_next_patient(
             "booking_id": booking.id,
             "patient_id": booking.patient_id,
             "clinic_id": booking.clinic_id,
+            "clinic_name": booking.clinic_name,
             "booking_date": booking.booking_date.isoformat(),
             "turn_number": booking.turn_number,
             "status": booking.status

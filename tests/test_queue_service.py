@@ -2,6 +2,7 @@
 import pytest
 import httpx
 
+from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 from concurrent.futures import ThreadPoolExecutor
 from fastapi.testclient import TestClient
@@ -35,6 +36,9 @@ TestingSessionLocal = sessionmaker(
 
 Base.metadata.create_all(bind=test_engine)
 
+FUTURE_DATE = (date.today() + timedelta(days=7)).isoformat()
+FUTURE_DATE_2 = (date.today() + timedelta(days=8)).isoformat()
+
 
 def override_get_db():
     db = TestingSessionLocal()
@@ -57,15 +61,72 @@ def mock_active_clinic(clinic_id):
     )
 
 
+def mock_working_hours(
+    weekday=None,
+    is_closed=False,
+    open_time="08:00:00",
+    close_time="20:00:00"
+):
+    if weekday is None:
+        return [
+            {
+                "id": day + 1,
+                "clinic_id": "C001",
+                "weekday": day,
+                "open_time": None if is_closed else open_time,
+                "close_time": None if is_closed else close_time,
+                "is_closed": is_closed
+            }
+            for day in range(7)
+        ]
+
+    return [
+        {
+            "id": 1,
+            "clinic_id": "C001",
+            "weekday": weekday,
+            "open_time": None if is_closed else open_time,
+            "close_time": None if is_closed else close_time,
+            "is_closed": is_closed
+        }
+    ]
+
+
+def fake_clinic_service_get(
+    working_hours=None,
+    clinic_status_code=200
+):
+    def fake_get(url, timeout):
+        if url.endswith("/working-hours"):
+            if isinstance(working_hours, Exception):
+                raise working_hours
+            if isinstance(working_hours, SimpleNamespace):
+                return working_hours
+            return SimpleNamespace(
+                status_code=200,
+                json=lambda: (
+                    working_hours
+                    if working_hours is not None
+                    else mock_working_hours()
+                )
+            )
+        if clinic_status_code == 200:
+            return mock_active_clinic(url.rstrip("/").split("/")[-1])
+        return SimpleNamespace(
+            status_code=clinic_status_code,
+            json=lambda: {"detail": "Clinic not found"}
+        )
+
+    return fake_get
+
+
 @pytest.fixture
 def client(monkeypatch):
 
     # Mock Clinic Service so tests do not depend on Docker
     monkeypatch.setattr(
         "queue_service.main.httpx.get",
-        lambda url, timeout: mock_active_clinic(
-            url.rstrip("/").split("/")[-1]
-        )
+        fake_clinic_service_get()
     )
 
     with TestingSessionLocal() as db:
@@ -91,7 +152,7 @@ def test_book_new_turn(client):
         json={
             "patient_id": "TEST001",
             "clinic_id": "C001",
-            "booking_date": "2026-12-19"
+            "booking_date": FUTURE_DATE
         },
         headers={"Idempotency-Key": "test-new-001"}
     )
@@ -106,14 +167,14 @@ def test_get_clinic_queue(client):
         json={
             "patient_id": "TEST001",
             "clinic_id": "C001",
-            "booking_date": "2026-12-19"
+            "booking_date": FUTURE_DATE
         },
         headers={"Idempotency-Key": "test-queue-001"}
     )
 
     response = client.get(
         "/queues/C001",
-        params={"booking_date": "2026-12-19"}
+        params={"booking_date": FUTURE_DATE}
     )
 
     assert response.status_code == 200
@@ -125,7 +186,7 @@ def test_prevent_duplicate_booking(client):
     booking = {
         "patient_id": "TEST001",
         "clinic_id": "C001",
-        "booking_date": "2026-12-19"
+        "booking_date": FUTURE_DATE
     }
 
     first_response = client.post(
@@ -150,7 +211,7 @@ def test_assign_next_turn_number(client):
         json={
             "patient_id": "TEST001",
             "clinic_id": "C001",
-            "booking_date": "2026-12-19"
+            "booking_date": FUTURE_DATE
         },
         headers={"Idempotency-Key": "test-turn-001"}
     )
@@ -160,7 +221,7 @@ def test_assign_next_turn_number(client):
         json={
             "patient_id": "TEST002",
             "clinic_id": "C001",
-            "booking_date": "2026-12-19"
+            "booking_date": FUTURE_DATE
         },
         headers={"Idempotency-Key": "test-turn-002"}
     )
@@ -177,7 +238,7 @@ def test_turn_numbers_are_independent_between_clinics(client):
         json={
             "patient_id": "TEST001",
             "clinic_id": "C002",
-            "booking_date": "2026-12-19"
+            "booking_date": FUTURE_DATE
         },
         headers={"Idempotency-Key": "test-clinic-001"}
     )
@@ -203,7 +264,7 @@ def test_booking_rejected_when_clinic_not_found(client, monkeypatch):
         json={
             "patient_id": "TEST404",
             "clinic_id": "UNKNOWN",
-            "booking_date": "2026-12-19"
+            "booking_date": FUTURE_DATE
         },
         headers={"Idempotency-Key": "test-clinic-404"}
     )
@@ -229,7 +290,7 @@ def test_booking_rejected_when_clinic_is_inactive(client, monkeypatch):
         json={
             "patient_id": "TEST_INACTIVE",
             "clinic_id": "INACTIVE001",
-            "booking_date": "2026-12-19"
+            "booking_date": FUTURE_DATE
         },
         headers={"Idempotency-Key": "test-inactive-001"}
     )
@@ -255,7 +316,7 @@ def test_booking_returns_503_when_clinic_service_unavailable(
         json={
             "patient_id": "TEST_UNAVAILABLE",
             "clinic_id": "C001",
-            "booking_date": "2026-12-19"
+            "booking_date": FUTURE_DATE
         },
         headers={"Idempotency-Key": "test-unavailable-001"}
     )
@@ -273,7 +334,7 @@ def test_cancel_waiting_booking(client):
         json={
             "patient_id": "TEST001",
             "clinic_id": "C001",
-            "booking_date": "2026-12-19"
+            "booking_date": FUTURE_DATE
         },
         headers={"Idempotency-Key": "test-cancel-001"}
     )
@@ -296,7 +357,7 @@ def test_cancel_already_cancelled_booking(client):
         json={
             "patient_id": "TEST001",
             "clinic_id": "C001",
-            "booking_date": "2026-12-19"
+            "booking_date": FUTURE_DATE
         },
         headers={"Idempotency-Key": "test-cancel-002"}
     )
@@ -324,7 +385,7 @@ def test_call_next_patient(client):
         json={
             "patient_id": "TEST001",
             "clinic_id": "C001",
-            "booking_date": "2026-12-19"
+            "booking_date": FUTURE_DATE
         },
         headers={"Idempotency-Key": "test-call-001"}
     )
@@ -333,7 +394,7 @@ def test_call_next_patient(client):
 
     response = client.post(
         "/queues/C001/call-next",
-        params={"booking_date": "2026-12-19"}
+        params={"booking_date": FUTURE_DATE}
     )
 
     assert response.status_code == 200
@@ -356,7 +417,7 @@ def test_idempotency_replays_same_booking(client):
     booking = {
         "patient_id": "TEST001",
         "clinic_id": "C001",
-        "booking_date": "2026-12-19"
+        "booking_date": FUTURE_DATE
     }
 
     first_response = client.post(
@@ -384,7 +445,7 @@ def test_idempotency_rejects_different_data(client):
         json={
             "patient_id": "TEST001",
             "clinic_id": "C001",
-            "booking_date": "2026-12-19"
+            "booking_date": FUTURE_DATE
         },
         headers={"Idempotency-Key": "test-reuse-001"}
     )
@@ -394,7 +455,7 @@ def test_idempotency_rejects_different_data(client):
         json={
             "patient_id": "TEST002",
             "clinic_id": "C001",
-            "booking_date": "2026-12-19"
+            "booking_date": FUTURE_DATE
         },
         headers={"Idempotency-Key": "test-reuse-001"}
     )
@@ -412,7 +473,7 @@ def test_concurrent_bookings_get_different_turn_numbers(client):
                 json={
                     "patient_id": patient_id,
                     "clinic_id": "C010",
-                    "booking_date": "2026-12-20"
+                    "booking_date": FUTURE_DATE_2
                 },
                 headers={"Idempotency-Key": key}
             )
@@ -453,7 +514,7 @@ def test_booking_creates_outbox_event(client):
         json={
             "patient_id": "OUTBOX001",
             "clinic_id": "C020",
-            "booking_date": "2026-12-19"
+            "booking_date": FUTURE_DATE
         },
         headers={"Idempotency-Key": "outbox-booking-001"}
     )
@@ -474,7 +535,7 @@ def test_idempotency_replay_does_not_create_duplicate_outbox_event(client):
     booking = {
         "patient_id": "OUTBOX002",
         "clinic_id": "C020",
-        "booking_date": "2026-12-19"
+        "booking_date": FUTURE_DATE
     }
 
     first_response = client.post(
@@ -506,7 +567,7 @@ def test_cancellation_creates_outbox_event(client):
         json={
             "patient_id": "OUTBOX003",
             "clinic_id": "C020",
-            "booking_date": "2026-12-19"
+            "booking_date": FUTURE_DATE
         },
         headers={"Idempotency-Key": "outbox-cancel-booking-001"}
     )
@@ -537,7 +598,7 @@ def test_call_next_creates_outbox_event(client):
         json={
             "patient_id": "OUTBOX004",
             "clinic_id": "C020",
-            "booking_date": "2026-12-19"
+            "booking_date": FUTURE_DATE
         },
         headers={"Idempotency-Key": "outbox-call-booking-001"}
     )
@@ -546,7 +607,7 @@ def test_call_next_creates_outbox_event(client):
 
     response = client.post(
         "/queues/C020/call-next",
-        params={"booking_date": "2026-12-19"}
+        params={"booking_date": FUTURE_DATE}
     )
 
     assert response.status_code == 200
@@ -559,3 +620,160 @@ def test_call_next_creates_outbox_event(client):
         assert len(events) == 1
         assert events[0].payload["patient_id"] == "OUTBOX004"
         assert events[0].status == "pending"
+
+
+# Working hours, past date, and clinic name tests
+
+
+def test_booking_rejected_on_closed_day(client, monkeypatch):
+    target_weekday = date.fromisoformat(FUTURE_DATE).weekday()
+    monkeypatch.setattr(
+        "queue_service.main.httpx.get",
+        fake_clinic_service_get(
+            working_hours=mock_working_hours(
+                weekday=target_weekday,
+                is_closed=True
+            )
+        )
+    )
+
+    response = client.post(
+        "/queues/book",
+        json={
+            "patient_id": "CLOSED001",
+            "clinic_id": "C001",
+            "booking_date": FUTURE_DATE
+        },
+        headers={"Idempotency-Key": "test-closed-day-001"}
+    )
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == "Clinic is closed on this day"
+
+
+def test_booking_rejected_when_working_hours_missing(client, monkeypatch):
+    monkeypatch.setattr(
+        "queue_service.main.httpx.get",
+        fake_clinic_service_get(working_hours=[])
+    )
+
+    response = client.post(
+        "/queues/book",
+        json={
+            "patient_id": "MISSINGHOURS001",
+            "clinic_id": "C001",
+            "booking_date": FUTURE_DATE
+        },
+        headers={"Idempotency-Key": "test-missing-hours-001"}
+    )
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == "Clinic is closed on this day"
+
+
+def test_booking_rejected_outside_working_hours_today(client, monkeypatch):
+    now = datetime.now()
+    open_time = (now - timedelta(hours=2)).time().replace(
+        microsecond=0
+    ).isoformat()
+    close_time = (now - timedelta(hours=1)).time().replace(
+        microsecond=0
+    ).isoformat()
+
+    monkeypatch.setattr(
+        "queue_service.main.httpx.get",
+        fake_clinic_service_get(
+            working_hours=mock_working_hours(
+                weekday=now.weekday(),
+                open_time=open_time,
+                close_time=close_time
+            )
+        )
+    )
+
+    response = client.post(
+        "/queues/book",
+        json={
+            "patient_id": "OUTSIDE001",
+            "clinic_id": "C001",
+            "booking_date": now.date().isoformat()
+        },
+        headers={"Idempotency-Key": "test-outside-hours-001"}
+    )
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == "Clinic is currently closed"
+
+
+def test_booking_rejected_for_past_date(client):
+    past_date = (date.today() - timedelta(days=1)).isoformat()
+
+    response = client.post(
+        "/queues/book",
+        json={
+            "patient_id": "PAST001",
+            "clinic_id": "C001",
+            "booking_date": past_date
+        },
+        headers={"Idempotency-Key": "test-past-date-001"}
+    )
+
+    assert response.status_code == 400
+    assert response.json()["detail"] == "Booking date cannot be in the past"
+
+
+def test_booking_returns_503_when_working_hours_unavailable(
+    client,
+    monkeypatch
+):
+    monkeypatch.setattr(
+        "queue_service.main.httpx.get",
+        fake_clinic_service_get(
+            working_hours=SimpleNamespace(
+                status_code=500,
+                json=lambda: {"detail": "Internal error"}
+            )
+        )
+    )
+
+    response = client.post(
+        "/queues/book",
+        json={
+            "patient_id": "HOURS503",
+            "clinic_id": "C001",
+            "booking_date": FUTURE_DATE
+        },
+        headers={"Idempotency-Key": "test-hours-503-001"}
+    )
+
+    assert response.status_code == 503
+    assert response.json()["detail"] == "Unable to validate clinic working hours"
+
+
+def test_booking_stores_clinic_name_in_booking_and_event(client):
+    response = client.post(
+        "/queues/book",
+        json={
+            "patient_id": "CLINICNAME001",
+            "clinic_id": "C030",
+            "booking_date": FUTURE_DATE
+        },
+        headers={"Idempotency-Key": "test-clinic-name-001"}
+    )
+
+    assert response.status_code == 201
+    assert response.json()["clinic_name"] == "Test Clinic"
+
+    queue_response = client.get(
+        "/queues/C030",
+        params={"booking_date": FUTURE_DATE}
+    )
+    assert queue_response.status_code == 200
+    assert queue_response.json()["queue"][0]["clinic_name"] == "Test Clinic"
+
+    with TestingSessionLocal() as db:
+        event = db.query(OutboxEvent).filter_by(
+            event_type="booking_created"
+        ).order_by(OutboxEvent.id.desc()).first()
+
+        assert event.payload["clinic_name"] == "Test Clinic"

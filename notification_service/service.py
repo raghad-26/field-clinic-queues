@@ -60,6 +60,7 @@ def process_event(db, event, sender=None):
             booking_id=get_booking_id(payload),
             patient_id=payload["patient_id"],
             clinic_id=payload["clinic_id"],
+            clinic_name=payload.get("clinic_name"),
             booking_date=parse_booking_date(
                 payload.get("booking_date")
             ),

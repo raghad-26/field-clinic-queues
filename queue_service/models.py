@@ -20,6 +20,7 @@ class QueueBooking(Base):
 
     patient_id = Column(String, nullable=False)
     clinic_id = Column(String, nullable=False)
+    clinic_name = Column(String(150), nullable=True)
 
     booking_date = Column(Date, nullable=False)
 

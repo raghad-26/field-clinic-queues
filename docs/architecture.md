@@ -36,6 +36,9 @@ Responsible for:
 - Handling concurrent booking requests.
 - Supporting idempotent booking requests.
 - Validating clinic availability through the Clinic Service.
+- Validating clinic working hours through the Clinic Service.
+- Rejecting bookings for closed days, clinics without working hours, same-day bookings outside working hours, and past dates.
+- Storing the clinic name with each booking and including it in event payloads.
 - Creating events using the Transactional Outbox Pattern.
 
 ### 3.2 Clinic Service
@@ -57,6 +60,8 @@ Responsible for:
 - Processing booking, cancellation, and patient-calling notifications.
 - Preventing duplicate notifications using the unique event identifier.
 - Storing notifications in PostgreSQL.
+- Delivering notifications through email via SMTP (Mailpit in Docker Compose) or console fallback.
+- Using clinic names in notification messages when available.
 - Exposing stored notifications through a REST API.
 - Handling notification delivery failures, retries, and dead-letter messages.
 
@@ -78,11 +83,14 @@ It is responsible for:
 - FastAPI
 - Pydantic
 - SQLAlchemy
+- Alembic
 - PostgreSQL
 - RabbitMQ
+- Mailpit (SMTP)
 - Docker
 - Docker Compose
 - Pytest
+- httpx
 
 ## 5. Communication Architecture
 
@@ -98,6 +106,8 @@ The Queue Service handles patient queue operations, while the Clinic Service pro
 
 Before creating a new booking, the Queue Service sends an HTTP request to the Clinic Service to verify that the clinic exists and is active.
 
+The Queue Service then requests the clinic working hours from the Clinic Service and verifies that the requested weekday is configured as an open day. For same-day bookings, it also verifies that the current time is inside the clinic working hours. Bookings for past dates are rejected before the Clinic Service is contacted.
+
 ### 5.2 Asynchronous Communication
 
 RabbitMQ is used for asynchronous event communication.
@@ -111,7 +121,7 @@ Instead, it follows the Transactional Outbox Pattern:
 3. The Outbox Publisher reads pending events.
 4. The publisher sends events to the durable RabbitMQ exchange `clinic.events`.
 5. Events are routed to the durable queue `clinic.notifications`.
-6. The Notification Consumer reads events from the queue, stores notifications, and acknowledges the messages.
+6. The Notification Consumer reads events from the queue, stores notifications, delivers them through the configured channel, and acknowledges the messages.
 
 Supported event types include:
 
@@ -123,26 +133,45 @@ Supported event types include:
 
 PostgreSQL is used for persistent data storage.
 
-The Queue Service uses the following tables:
+Each service uses a separate database:
 
-- `queue_bookings`: Stores patient bookings, turn numbers, dates, and statuses.
+- `clinic_db` for the Clinic Service.
+- `queue_db` for the Queue Service and Outbox Publisher.
+- `notification_db` for the Notification Service API and Consumer.
+- `field_clinic_test_db` for the Queue Service automated tests.
+
+The Queue Service uses the following tables in `queue_db`:
+
+- `queue_bookings`: Stores patient bookings, clinic name, turn numbers, dates, and statuses.
 - `idempotency_records`: Stores idempotency keys, request hashes, and saved responses.
 - `outbox_events`: Stores events waiting to be published and their publishing status.
 
-The Clinic Service uses the following tables:
+The Clinic Service uses the following tables in `clinic_db`:
 
 - `clinics`: Stores clinic identifiers, names, locations, descriptions, active status, and creation timestamps.
 - `clinic_working_hours`: Stores the working hours and closed-day information for each clinic.
 
-The Notification Service uses the following table:
+The Notification Service uses the following table in `notification_db`:
 
-- `notifications`: Stores event identifiers, notification details, message content, delivery status, attempts, errors, and timestamps.
+- `notifications`: Stores event identifiers, clinic name, notification details, message content, delivery channel, delivery status, attempts, errors, and timestamps.
 
-The services use SQLAlchemy to interact with the PostgreSQL database.
+The services use SQLAlchemy to interact with their PostgreSQL databases.
 
 The database provides persistent storage, transaction support, and constraints to protect data consistency.
 
-The Clinic Service and Notification Service create their tables automatically at startup. The Queue Service tables are created by the one-time `queue_db_init` service in Docker Compose before the Queue Service and Outbox Publisher start.
+### 6.1 Database Initialization and Migrations
+
+The `init-db/01-create-databases.sql` script runs automatically on a fresh PostgreSQL volume and creates `queue_db`, `notification_db`, and `field_clinic_test_db`; `clinic_db` is created by the PostgreSQL container configuration.
+
+Alembic manages the schema of each service database:
+
+- `clinic_service/alembic.ini` and `clinic_service/migrations/`
+- `queue_service/alembic.ini` and `queue_service/migrations/`
+- `notification_service/alembic.ini` and `notification_service/migrations/`
+
+In Docker Compose, the one-time services `clinic_migrate`, `queue_migrate`, and `notification_migrate` run `alembic upgrade head` against their respective databases. The application containers wait for their migration service to complete successfully before starting. Each database records the applied revision (`0001_initial`) in its `alembic_version` table.
+
+The Clinic Service and Notification Service also keep table creation on startup as a safe fallback for standalone and test runs.
 
 ## 7. Consistency and Duplicate Prevention
 
@@ -186,16 +215,21 @@ The Queue Service, Outbox Publisher, and Notification Service implement reliabil
 - Dead-letter queue after repeated failures.
 - Automatic consumer reconnection with backoff.
 - Configurable artificial latency for performance testing.
+- Docker Compose healthchecks for PostgreSQL, RabbitMQ, Mailpit, and all three FastAPI services.
+- Explicit startup ordering using healthchecks and migration completion conditions.
+- Alembic database migrations before application startup.
 
 The Outbox Publisher keeps failed events pending and retries publishing when RabbitMQ becomes available again.
 
 The Clinic Service uses database persistence and validation to maintain clinic information and working-hour consistency.
 
+The Queue Service returns HTTP 503 if the Clinic Service cannot be reached during booking validation, and continues normally once the Clinic Service recovers.
+
 The Notification Consumer moves failed messages to the retry queue `clinic.notifications.retry`. After the retry delay expires, messages return to the main queue. After three failed attempts, messages are moved to the dead-letter queue `clinic.notifications.dlq`. Invalid messages are moved directly to the dead-letter queue.
 
 Performance testing measures response times, including average latency, P50, and P95.
 
-The complete integrated system and its failure scenarios have been verified using Docker Compose.
+The complete integrated system and its failure scenarios have been verified using Docker Compose from a fresh volume.
 
 ## 9. Deployment
 
@@ -203,14 +237,15 @@ Docker and Docker Compose are used to run the project's containerized components
 
 The Compose configuration includes:
 
-- PostgreSQL database.
-- RabbitMQ message broker.
+- PostgreSQL database with initialization script and healthcheck.
+- RabbitMQ message broker with a port-connectivity healthcheck.
+- Mailpit SMTP server and web inbox.
 - Queue Service.
 - Clinic Service.
 - Outbox Publisher.
 - Notification Service API.
 - Notification Consumer.
-- One-time Queue database initialization service (`queue_db_init`).
+- One-time Alembic migration services (`clinic_migrate`, `queue_migrate`, `notification_migrate`).
 
 The Clinic Service runs in a separate Docker container and exposes its API on host port `8003`, mapped to container port `8002`.
 
@@ -220,19 +255,25 @@ The Notification Service API is exposed on host port `8002`.
 
 The Notification Consumer uses the same Docker image as the Notification Service API and runs the consumer process.
 
-The `queue_db_init` service uses the Queue Service image, creates the Queue Service tables, and exits successfully before the Queue Service and Outbox Publisher start.
+The Queue Service waits for the Clinic Service healthcheck to pass, and all application services wait for their migration job to complete successfully.
+
+Mailpit exposes SMTP on host port `1025` and its web interface on host port `8025`. The Notification Consumer uses `NOTIFICATION_CHANNEL=email` with `SMTP_HOST=mailpit` and `SMTP_PORT=1025`.
+
+The saved script `scripts/e2e_check.py` verifies the complete running system, including migrations, working-hours validation, asynchronous notifications, and email delivery through Mailpit.
 
 ## 10. Architecture Summary
 
-The architecture separates queue management, clinic management, and notification responsibilities into independent services.
+The architecture separates queue management, clinic management, and notification responsibilities into independent services with separate databases.
 
-The Queue Service manages patient booking operations, validates clinics through the Clinic Service, and stores events transactionally.
+The Queue Service manages patient booking operations, validates clinics and working hours through the Clinic Service, and stores events transactionally.
 
 The Clinic Service manages clinic information and working hours through REST APIs.
 
 The Outbox Publisher transfers pending events to RabbitMQ, supporting asynchronous communication and reliable event publishing.
 
-The Notification Service consumes these events, stores notifications, and exposes them through a REST API.
+The Notification Service consumes these events, stores notifications, delivers emails through Mailpit SMTP, and exposes notifications through a REST API.
+
+Alembic migrations, healthchecks, and explicit startup ordering make deployments deterministic and repeatable.
 
 This architecture improves separation of responsibilities, data consistency, maintainability, and fault tolerance.
 
@@ -249,21 +290,30 @@ flowchart TD
     end
 
     subgraph Infrastructure[Shared Infrastructure]
-        DB[(PostgreSQL)]
+        ClinicDB[(clinic_db)]
+        QueueDB[(queue_db)]
+        NotificationDB[(notification_db)]
         Outbox[Outbox Publisher]
         RabbitMQ[(RabbitMQ)]
+        Mailpit[(Mailpit SMTP)]
+        Migrations[Alembic Migrations]
     end
 
     Client -->|REST API| Queue
     Client -->|REST API| Clinic
     Client -->|REST API| Notification
 
-    Queue -->|Validate clinic| Clinic
-    Queue -->|Store bookings and events| DB
-    Clinic -->|Store clinic information and working hours| DB
+    Queue -->|Validate clinic and working hours| Clinic
+    Queue -->|Store bookings and events| QueueDB
+    Clinic -->|Store clinic information and working hours| ClinicDB
 
-    DB -->|Read pending events| Outbox
+    QueueDB -->|Read pending events| Outbox
     Outbox -->|Publish events| RabbitMQ
     RabbitMQ -->|Consume events| Notification
-    Notification -->|Store notifications| DB
+    Notification -->|Store notifications| NotificationDB
+    Notification -->|Send email| Mailpit
+
+    Migrations --> ClinicDB
+    Migrations --> QueueDB
+    Migrations --> NotificationDB
 ```

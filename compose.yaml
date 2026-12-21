@@ -4,15 +4,16 @@ services:
     image: postgres:16-alpine
     container_name: field-clinic-db
     environment:
-      POSTGRES_DB: field_clinic_db
+      POSTGRES_DB: clinic_db
       POSTGRES_USER: clinic_user
       POSTGRES_PASSWORD: clinic_dev_password
     ports:
       - "5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
+      - ./init-db:/docker-entrypoint-initdb.d:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U clinic_user -d field_clinic_db"]
+      test: ["CMD-SHELL", "pg_isready -h localhost -p 5432 -U clinic_user -d clinic_db"]
       interval: 5s
       timeout: 5s
       retries: 5
@@ -27,10 +28,94 @@ services:
       RABBITMQ_DEFAULT_USER: clinic_user
       RABBITMQ_DEFAULT_PASS: clinic_dev_password
     healthcheck:
-      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
-      interval: 10s
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+      interval: 5s
       timeout: 5s
-      retries: 5
+      retries: 10
+
+  mailpit:
+    image: axllent/mailpit
+    container_name: field-clinic-mailpit
+    ports:
+      - "1025:1025"
+      - "8025:8025"
+    environment:
+      MP_MAX_MESSAGES: "500"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:8025/livez"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  clinic_migrate:
+    build:
+      context: .
+      dockerfile: clinic_service/Dockerfile
+    container_name: field-clinic-clinic-migrate
+    command:
+      - sh
+      - -c
+      - "for i in 1 2 3 4 5 6 7 8 9 10; do alembic -c clinic_service/alembic.ini upgrade head && exit 0; sleep 2; done; exit 1"
+    environment:
+      DATABASE_URL: postgresql+psycopg2://clinic_user:clinic_dev_password@db:5432/clinic_db
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+
+  queue_migrate:
+    build:
+      context: .
+      dockerfile: queue_service/Dockerfile
+    container_name: field-clinic-queue-migrate
+    command:
+      - sh
+      - -c
+      - "for i in 1 2 3 4 5 6 7 8 9 10; do alembic -c queue_service/alembic.ini upgrade head && exit 0; sleep 2; done; exit 1"
+    environment:
+      DATABASE_URL: postgresql+psycopg2://clinic_user:clinic_dev_password@db:5432/queue_db
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+
+  notification_migrate:
+    build:
+      context: .
+      dockerfile: notification_service/Dockerfile
+    container_name: field-clinic-notification-migrate
+    command:
+      - sh
+      - -c
+      - "for i in 1 2 3 4 5 6 7 8 9 10; do alembic -c notification_service/alembic.ini upgrade head && exit 0; sleep 2; done; exit 1"
+    environment:
+      DATABASE_URL: postgresql+psycopg2://clinic_user:clinic_dev_password@db:5432/notification_db
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+
+  clinic_service:
+    build:
+      context: .
+      dockerfile: clinic_service/Dockerfile
+    container_name: field-clinic-clinic
+    environment:
+      DATABASE_URL: postgresql+psycopg2://clinic_user:clinic_dev_password@db:5432/clinic_db
+    ports:
+      - "8003:8002"
+    depends_on:
+      db:
+        condition: service_healthy
+      clinic_migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8002/', timeout=2)"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+    restart: unless-stopped
 
   queue_service:
     build:
@@ -38,7 +123,7 @@ services:
       dockerfile: queue_service/Dockerfile
     container_name: field-clinic-queue
     environment:
-      DATABASE_URL: postgresql+psycopg2://clinic_user:clinic_dev_password@db:5432/field_clinic_db
+      DATABASE_URL: postgresql+psycopg2://clinic_user:clinic_dev_password@db:5432/queue_db
       QUEUE_LATENCY_SECONDS: ${QUEUE_LATENCY_SECONDS:-0}
       CLINIC_SERVICE_URL: http://clinic_service:8002
     ports:
@@ -46,27 +131,17 @@ services:
     depends_on:
       db:
         condition: service_healthy
-      queue_db_init:
+      queue_migrate:
         condition: service_completed_successfully
       clinic_service:
-        condition: service_started
-    restart: unless-stopped
-
-  queue_db_init:
-    build:
-      context: .
-      dockerfile: queue_service/Dockerfile
-    container_name: field-clinic-queue-db-init
-    command:
-      - python
-      - -c
-      - "from queue_service.database import Base, engine; from queue_service import models; Base.metadata.create_all(bind=engine); print('Queue Service tables are ready')"
-    environment:
-      DATABASE_URL: postgresql+psycopg2://clinic_user:clinic_dev_password@db:5432/field_clinic_db
-    depends_on:
-      db:
         condition: service_healthy
-    restart: "no"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/', timeout=2)"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+    restart: unless-stopped
 
   outbox_publisher:
     build:
@@ -75,7 +150,7 @@ services:
     container_name: field-clinic-outbox-publisher
     command: ["python", "-m", "queue_service.outbox_publisher"]
     environment:
-      DATABASE_URL: postgresql+psycopg2://clinic_user:clinic_dev_password@db:5432/field_clinic_db
+      DATABASE_URL: postgresql+psycopg2://clinic_user:clinic_dev_password@db:5432/queue_db
       RABBITMQ_HOST: rabbitmq
       RABBITMQ_PORT: "5672"
       RABBITMQ_USER: clinic_user
@@ -86,22 +161,8 @@ services:
         condition: service_healthy
       rabbitmq:
         condition: service_healthy
-      queue_db_init:
+      queue_migrate:
         condition: service_completed_successfully
-    restart: unless-stopped
-
-  clinic_service:
-    build:
-      context: .
-      dockerfile: clinic_service/Dockerfile
-    container_name: field-clinic-clinic
-    environment:
-      DATABASE_URL: postgresql+psycopg2://clinic_user:clinic_dev_password@db:5432/field_clinic_db
-    ports:
-      - "8003:8002"
-    depends_on:
-      db:
-        condition: service_healthy
     restart: unless-stopped
 
   notification_service:
@@ -110,12 +171,20 @@ services:
       dockerfile: notification_service/Dockerfile
     container_name: field-clinic-notification
     environment:
-      DATABASE_URL: postgresql+psycopg2://clinic_user:clinic_dev_password@db:5432/field_clinic_db
+      DATABASE_URL: postgresql+psycopg2://clinic_user:clinic_dev_password@db:5432/notification_db
     ports:
       - "8002:8002"
     depends_on:
       db:
         condition: service_healthy
+      notification_migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8002/', timeout=2)"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
     restart: unless-stopped
 
   notification_consumer:
@@ -125,17 +194,25 @@ services:
     container_name: field-clinic-notification-consumer
     command: ["python", "-m", "notification_service.consumer"]
     environment:
-      DATABASE_URL: postgresql+psycopg2://clinic_user:clinic_dev_password@db:5432/field_clinic_db
+      DATABASE_URL: postgresql+psycopg2://clinic_user:clinic_dev_password@db:5432/notification_db
       RABBITMQ_HOST: rabbitmq
       RABBITMQ_PORT: "5672"
       RABBITMQ_USER: clinic_user
       RABBITMQ_PASSWORD: clinic_dev_password
       NOTIFICATION_MAX_RETRY_ATTEMPTS: "3"
       NOTIFICATION_RETRY_DELAY_MS: "5000"
+      NOTIFICATION_CHANNEL: email
+      SMTP_HOST: mailpit
+      SMTP_PORT: "1025"
+      SMTP_FROM: clinic-notifications@fieldclinic.local
     depends_on:
       db:
         condition: service_healthy
       rabbitmq:
+        condition: service_healthy
+      notification_migrate:
+        condition: service_completed_successfully
+      mailpit:
         condition: service_healthy
     restart: unless-stopped
 
