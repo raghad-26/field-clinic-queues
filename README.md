@@ -17,7 +17,7 @@ The main goals are to prevent duplicate bookings, maintain consistent queue data
 
 The project follows a Microservices Architecture.
 
-The planned system consists of three main services:
+The system consists of three main services:
 
 ### Queue Service
 
@@ -28,6 +28,7 @@ Responsible for:
 - Calling the next waiting patient.
 - Preventing duplicate bookings and turn numbers.
 - Supporting safe concurrent booking requests.
+- Validating clinic availability through the Clinic Service.
 
 ### Clinic Service
 
@@ -35,17 +36,16 @@ Responsible for:
 - Managing clinic information.
 - Providing clinic details.
 - Managing clinic working hours.
-
-**Status:** Under development.
+- Activating and deactivating clinics.
 
 ### Notification Service
 
 Responsible for:
 - Receiving events from RabbitMQ.
-- Processing booking and cancellation notifications.
-- Handling message failures and retries.
-
-**Status:** Under development.
+- Processing booking, cancellation, and patient-calling notifications.
+- Storing notifications in PostgreSQL.
+- Exposing stored notifications through a REST API.
+- Handling message failures, retries, and dead-letter messages.
 
 ### Shared Infrastructure
 
@@ -78,6 +78,7 @@ The Queue Service has been implemented using Python, FastAPI, and SQLAlchemy.
 - Assign unique turn numbers within each clinic and date.
 - Prevent duplicate patient bookings.
 - Support idempotent booking requests.
+- Validate clinic existence and active status through the Clinic Service.
 - Create Outbox events for booking, cancellation, and patient-calling operations.
 
 ### API Endpoints
@@ -108,7 +109,37 @@ Database transactions and unique constraints provide additional protection again
 
 The service was tested using two instances connected to the same PostgreSQL database.
 
-## 5. Database
+## 5. Clinic Service Implementation
+
+The Clinic Service has been implemented using Python, FastAPI, Pydantic, and SQLAlchemy.
+
+### Main Features
+
+- Create new clinics.
+- List registered clinics.
+- Retrieve clinic details.
+- Update clinic information and active status.
+- Add, update, and retrieve clinic working hours.
+- Validate working-hour configurations.
+
+### API Endpoints
+
+| Method | Endpoint | Description |
+|---|---|---|
+| GET | `/` | Check service availability |
+| POST | `/clinics` | Create a clinic |
+| GET | `/clinics` | List clinics |
+| GET | `/clinics/{clinic_id}` | Retrieve clinic details |
+| PATCH | `/clinics/{clinic_id}` | Update clinic information |
+| POST | `/clinics/{clinic_id}/working-hours` | Add or update working hours |
+| GET | `/clinics/{clinic_id}/working-hours` | Retrieve working hours |
+
+### Database Tables
+
+- `clinics`: Stores clinic identifiers, names, locations, descriptions, active status, and creation timestamps.
+- `clinic_working_hours`: Stores working hours and closed-day information for each clinic and weekday.
+
+## 6. Database
 
 PostgreSQL is used for persistent storage.
 
@@ -118,9 +149,20 @@ The Queue Service uses the following main tables:
 - `idempotency_records`: Stores idempotency keys and saved responses.
 - `outbox_events`: Stores events waiting to be published or already published.
 
-The database uses transactions and unique constraints to maintain booking consistency.
+The Clinic Service uses the following tables:
 
-## 6. Asynchronous Communication
+- `clinics`: Stores clinic information.
+- `clinic_working_hours`: Stores clinic working hours.
+
+The Notification Service uses the following table:
+
+- `notifications`: Stores notification details, delivery status, attempts, and timestamps. The `event_id` column is unique to prevent duplicate notifications.
+
+The database uses transactions and unique constraints to maintain consistency.
+
+The Clinic Service and Notification Service create their tables automatically at startup. In Docker Compose, the one-time `queue_db_init` service creates the Queue Service tables before the Queue Service and Outbox Publisher start.
+
+## 7. Asynchronous Communication
 
 RabbitMQ is used for asynchronous event communication.
 
@@ -140,16 +182,41 @@ Supported event types include:
 
 Publisher confirms and retry handling are used to improve message delivery reliability.
 
-The Notification Service consumer and its message-processing behavior are still under development and will be documented after implementation and testing.
+### Notification Service Processing
 
-## 7. Running the Available Services
+The Notification Service consumer reads messages from the durable queue `clinic.notifications`.
+
+For each message, the consumer:
+
+1. Validates the message format and event type.
+2. Checks whether the event was already processed using the unique `event_id`.
+3. Builds the notification message for the event type.
+4. Stores the notification in the `notifications` table.
+5. Simulates notification delivery through the console and logs, then marks the notification as `sent`.
+6. Acknowledges the message.
+
+If processing fails, the message is moved to the retry queue `clinic.notifications.retry`. After the retry delay expires, RabbitMQ returns it to the main queue. After three failed attempts, the message is moved to the dead-letter queue `clinic.notifications.dlq` and the notification status becomes `dead_lettered`.
+
+Invalid messages are moved directly to the dead-letter queue.
+
+### Notification API Endpoints
+
+| Method | Endpoint | Description |
+|---|---|---|
+| GET | `/` | Check service availability |
+| GET | `/notifications` | List notifications with optional filters |
+| GET | `/notifications/{notification_id}` | Retrieve one notification |
+
+Supported filters: `patient_id`, `clinic_id`, `status`, and `event_type`.
+
+## 8. Running the Services
 
 ### Prerequisites
 
 - Docker Desktop
 - Docker Compose
 
-### Start the Available Services
+### Start the Services
 
 From the project root directory, run:
 
@@ -173,26 +240,64 @@ Queue Service:
 
 http://localhost:8001/
 
+### Access the Notification Service API
+
+Swagger documentation:
+
+http://localhost:8002/docs
+
+Notification Service:
+
+http://localhost:8002/
+
+### Access the Clinic Service API
+
+Swagger documentation:
+
+http://localhost:8003/docs
+
+Clinic Service:
+
+http://localhost:8003/
+
 ### Access RabbitMQ Management
 
 http://localhost:15673
 
 Use the RabbitMQ credentials configured in `compose.yaml`.
 
-**Note:** The current Docker Compose configuration runs the available infrastructure and Queue Service components. The complete three-service deployment will be documented after Clinic Service and Notification Service are implemented and integrated.
+**Note:** The Docker Compose configuration runs the complete integrated system: PostgreSQL, RabbitMQ, Queue Service, Clinic Service, Outbox Publisher, Notification Service API, Notification Consumer, and the one-time Queue database initialization service.
 
-## 8. Testing and Performance
+## 9. Testing and Performance
 
 ### Automated Tests
 
-The Queue Service test suite completed successfully:
+The full automated test suite completed successfully:
 
-- 16 tests passed.
-- 1 warning.
+| Test Suite | Passed Tests |
+|---|---:|
+| Queue Service | 19 |
+| Clinic Service | 13 |
+| Notification Service | 12 |
+| **Total** | **44** |
 
-The warning was a deprecation notice and did not cause test failure.
+**Overall result: 44 tests passed.**
 
-The tests cover booking, cancellation, queue management, idempotency, concurrency, and Outbox event creation.
+The test run reported three warnings related to framework and test-client deprecations. They did not cause test failures.
+
+The tests cover booking, cancellation, queue management, idempotency, concurrency, Outbox event creation, clinic management, working hours, notification processing, retries, dead-letter handling, and the notification API.
+
+### End-to-End Integration Testing
+
+The complete system was tested using Docker Compose. The verified workflow includes:
+
+- Creating and updating clinics and working hours.
+- Rejecting bookings for unknown or inactive clinics.
+- Booking turns with idempotency and duplicate prevention.
+- Viewing queues, cancelling bookings, and calling the next patient.
+- Publishing events through the Outbox Publisher to RabbitMQ.
+- Consuming events and storing notifications.
+- Retrieving and filtering notifications through the Notification Service API.
 
 ### Performance Testing
 
@@ -214,6 +319,12 @@ The Outbox Publisher was tested while RabbitMQ was unavailable.
 
 Pending events remained stored in PostgreSQL and were successfully published after RabbitMQ became available again.
 
+The Notification Consumer was stopped while bookings were created. Messages remained in RabbitMQ and were processed after the consumer restarted.
+
+The Clinic Service was stopped during a booking request. The Queue Service returned HTTP 503, and bookings succeeded again after the Clinic Service restarted.
+
+Notification delivery failure was tested by simulating delivery failures. Messages moved through the retry queue and reached the dead-letter queue after three attempts.
+
 ### Multi-Instance Testing
 
 Two Queue Service instances were tested against the same PostgreSQL database.
@@ -222,7 +333,7 @@ Concurrent booking requests received different turn numbers.
 
 Cross-instance idempotency was also verified: repeating the same request through another instance returned the original booking instead of creating a duplicate.
 
-## 9. Running Tests
+## 10. Running Tests
 
 From the project root directory, run:
 
@@ -230,13 +341,30 @@ From the project root directory, run:
 pytest -q
 ```
 
-The current test suite covers the Queue Service implementation.
+The Queue Service tests require a PostgreSQL test database named `field_clinic_test_db` on `localhost:5432`. The Clinic Service and Notification Service tests use in-memory SQLite databases.
 
-## 10. Project Structure
+The current test suite covers the Queue Service, Clinic Service, Notification Service, and their integration behavior.
+
+## 11. Project Structure
 
 field-clinic-queues/
 |-- clinic_service/
+|   |-- main.py
+|   |-- database.py
+|   |-- models.py
+|   |-- schemas.py
+|   |-- Dockerfile
 |-- notification_service/
+|   |-- main.py
+|   |-- consumer.py
+|   |-- service.py
+|   |-- handlers.py
+|   |-- delivery.py
+|   |-- models.py
+|   |-- database.py
+|   |-- config.py
+|   |-- Dockerfile
+|   |-- README.md
 |-- queue_service/
 |   |-- main.py
 |   |-- database.py
@@ -245,6 +373,8 @@ field-clinic-queues/
 |   |-- Dockerfile
 |-- tests/
 |   |-- test_queue_service.py
+|   |-- test_clinic_service.py
+|   |-- test_notification_service.py
 |-- docs/
 |   |-- architecture.md
 |   |-- final_report.md
@@ -254,30 +384,23 @@ field-clinic-queues/
 |-- measure_queue_performance.py
 |-- README.md
 
-## 11. Team Responsibilities
+## 12. Team Responsibilities
 
-The project is being developed collaboratively.
+The project was developed collaboratively.
 
 - **Queue Service:** Responsible for patient queue management.
 - **Clinic Service:** Responsible for clinic information and working hours.
 - **Notification Service:** Responsible for processing asynchronous notification events.
+- **All team members:** Integration, testing, documentation, and presentation.
 
-The complete implementation and integration results will be added after all team members finish their assigned services.
+## 13. Project Status
 
-## 12. Project Status
+The Queue Service, Clinic Service, and Notification Service implementations are complete.
 
-The Queue Service implementation and its main tests have been completed.
+The Outbox Publisher, RabbitMQ communication, Notification Consumer, retry handling, and dead-letter handling have been tested.
 
-The Outbox Publisher and its communication with RabbitMQ have also been tested.
+All three services are integrated and running together using Docker Compose.
 
-Clinic Service and Notification Service are still under development.
+The end-to-end workflow and failure scenarios have been verified.
 
-The remaining work includes:
-
-- Completing the Clinic Service.
-- Completing the Notification Service consumer.
-- Integrating all three services.
-- Testing the complete system using Docker Compose.
-- Performing end-to-end and failure testing.
-- Updating the final report and documentation.
-- Preparing the project demonstration video.
+The remaining task is preparing the project demonstration video.

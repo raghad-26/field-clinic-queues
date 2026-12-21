@@ -1,5 +1,5 @@
 ﻿# Field Clinic Queue Management System
-## Project Report – Queue Service and Clinic Service
+## Project Report – Queue Service, Clinic Service, and Notification Service
 
 ## Course Information
 
@@ -24,7 +24,7 @@ The system aims to simplify patient booking, reduce waiting-time confusion, prev
 
 The project follows a microservices architecture. Each service is responsible for a specific part of the system and communicates with other services through defined interfaces and asynchronous events.
 
-This report documents the implementation and integration of the Queue Service and Clinic Service. The Notification Service will be documented and integrated into this report after its implementation is completed.
+This report documents the implementation and integration of the Queue Service, the Clinic Service, and the Notification Service, including the complete end-to-end workflow and failure testing.
 
 ## 2. Project Objectives
 
@@ -39,17 +39,19 @@ The main objectives are:
 - Support reliable communication between distributed services.
 - Handle repeated requests safely through idempotency.
 - Support asynchronous event communication using RabbitMQ.
-- Test service functionality and integration.
+- Process events and deliver patient notifications reliably.
+- Handle message failures and retries safely.
+- Test service functionality, integration, and failure scenarios.
 
 ## 3. System Architecture
 
 The system is designed using a microservices architecture.
 
-Its planned components are:
+Its components are:
 
 1. **Queue Service:** Manages patient bookings, queue retrieval, cancellation, and calling the next patient.
 2. **Clinic Service:** Manages clinic information, activation status, and working hours.
-3. **Notification Service:** Will consume system events and handle patient notifications.
+3. **Notification Service:** Consumes system events, stores notifications, and exposes them through a REST API.
 4. **PostgreSQL:** Provides persistent data storage.
 5. **RabbitMQ:** Provides asynchronous message communication.
 6. **Outbox Publisher:** Publishes events stored in the database to RabbitMQ.
@@ -60,9 +62,7 @@ The Queue Service communicates synchronously with the Clinic Service through HTT
 
 Before creating a new booking, the Queue Service checks the requested clinic through the Clinic Service. It verifies that the clinic exists and is active.
 
-The system also uses the Transactional Outbox Pattern and RabbitMQ for asynchronous event publishing.
-
-The Notification Service consumer and complete three-service integration remain pending.
+The system also uses the Transactional Outbox Pattern and RabbitMQ for asynchronous event communication. The Outbox Publisher reads events from the database and publishes them to RabbitMQ. The Notification Consumer reads events from RabbitMQ, stores notifications in the database, and exposes them through the Notification Service API.
 
 ## 4. Queue Service Implementation
 
@@ -216,13 +216,104 @@ The verified running components include:
 
 - Queue Service.
 - Clinic Service.
+- Notification Service API.
+- Notification Consumer.
 - PostgreSQL database.
 - RabbitMQ.
 - Outbox Publisher.
+- One-time Queue database initialization service (`queue_db_init`).
 
 The Queue Service and Clinic Service were rebuilt and run successfully. Communication between the two services was verified from inside the Queue Service container.
 
-## 7. Asynchronous Communication
+## 7. Notification Service Implementation
+
+The Notification Service was implemented using Python, FastAPI, Pydantic, SQLAlchemy, and pika.
+
+The service consists of two components that use the same Docker image:
+
+1. **Notification Service API:** A FastAPI service that exposes stored notifications on port `8002`.
+2. **Notification Consumer:** A background process that consumes events from RabbitMQ, stores notifications, and simulates notification delivery.
+
+### 7.1 Main Features
+
+- Consuming events from the durable RabbitMQ queue `clinic.notifications`.
+- Processing the event types `booking_created`, `booking_cancelled`, and `patient_called`.
+- Validating event messages and routing invalid messages to a dead-letter queue.
+- Preventing duplicate notifications using the unique event identifier.
+- Storing notification details and delivery status in PostgreSQL.
+- Simulating notification delivery through the console and logs.
+- Retrying failed deliveries using a delayed retry queue.
+- Moving messages to a dead-letter queue after repeated failures.
+- Exposing notifications through a REST API with filtering support.
+
+### 7.2 Event Processing Workflow
+
+For each message received from RabbitMQ, the consumer:
+
+1. Decodes and validates the JSON message.
+2. Rejects unsupported event types and missing required fields.
+3. Checks whether the `event_id` was already processed.
+4. Builds the notification message based on the event type.
+5. Stores the notification in the `notifications` table.
+6. Calls the simulated delivery function.
+7. Marks the notification as `sent` and records the delivery timestamp.
+8. Acknowledges the message after successful processing.
+
+The `booking_created` payload uses `id` as the booking identifier, while `booking_cancelled` and `patient_called` use `booking_id`. Both formats are normalized into the `booking_id` column.
+
+### 7.3 Notification Delivery and Retry Handling
+
+Notification delivery is simulated through a dedicated delivery function that writes the notification to the console and logs. The notification record is stored in PostgreSQL, and the delivery channel can be replaced later without changing the processing logic.
+
+Notification statuses include:
+
+- `pending`: The notification record was created.
+- `sent`: Delivery completed successfully.
+- `failed`: A delivery attempt failed and a retry was scheduled.
+- `dead_lettered`: The message failed after the maximum number of attempts.
+
+When processing fails, the consumer publishes the message to the retry queue `clinic.notifications.retry` with a retry counter. The retry queue uses a message TTL. After the TTL expires, RabbitMQ returns the message to the main queue.
+
+After three failed attempts, the message is published to the dead-letter queue `clinic.notifications.dlq` and the notification status becomes `dead_lettered`.
+
+Invalid messages, including malformed JSON, unsupported event types, and messages with missing required fields, are sent directly to the dead-letter queue.
+
+The consumer also reconnects automatically with exponential backoff if the RabbitMQ connection is lost.
+
+### 7.4 Notification API Endpoints
+
+| Method | Endpoint | Description |
+|---|---|---|
+| GET | `/` | Service health check |
+| GET | `/notifications` | List notifications with optional filters |
+| GET | `/notifications/{notification_id}` | Retrieve one notification |
+
+The list endpoint supports filtering by `patient_id`, `clinic_id`, `status`, and `event_type`.
+
+### 7.5 Database Design
+
+The Notification Service uses one main table:
+
+**notifications**
+- Internal database ID.
+- Unique event identifier.
+- Event type.
+- Booking identifier.
+- Patient identifier.
+- Clinic identifier.
+- Booking date.
+- Turn number.
+- Delivery channel.
+- Notification message.
+- Delivery status.
+- Attempts count.
+- Last error.
+- Creation timestamp.
+- Delivery timestamp.
+
+The unique constraint on `event_id` prevents duplicate notification records when the same event is delivered more than once.
+
+## 8. Asynchronous Communication
 
 The system uses the Transactional Outbox Pattern.
 
@@ -230,19 +321,23 @@ When a booking is created, cancelled, or a patient is called, the corresponding 
 
 The Outbox Publisher reads pending events and publishes them to RabbitMQ.
 
+The publisher uses the durable topic exchange `clinic.events` and the durable queue `clinic.notifications`.
+
+The Notification Consumer reads events from the queue, stores notifications in the `notifications` table, and acknowledges the messages.
+
 This approach helps prevent events from being lost when the message broker is temporarily unavailable.
 
-The following event types were verified:
+The following event types were verified end-to-end:
 
 - `booking_created`
 - `booking_cancelled`
 - `patient_called`
 
-The Notification Service consumer and end-to-end notification delivery will be documented after implementation and testing.
+The complete asynchronous workflow was verified: each queue operation created an Outbox event, the Outbox Publisher published it to RabbitMQ, the Notification Consumer stored the notification, and the Notification Service API returned the stored notification.
 
-## 8. Testing and Results
+## 9. Testing and Results
 
-### 8.1 Automated Tests
+### 9.1 Automated Tests
 
 The current automated test suite completed successfully:
 
@@ -250,13 +345,16 @@ The current automated test suite completed successfully:
 |---|---:|
 | Queue Service | 19 |
 | Clinic Service | 13 |
-| **Total** | **32** |
+| Notification Service | 12 |
+| **Total** | **44** |
 
-**Overall result: 32 tests passed.**
+**Overall result: 44 tests passed.**
 
 The test run reported three warnings related to framework and test-client deprecations. They did not cause test failures.
 
-### 8.2 Queue Service Performance Testing
+The Notification Service tests cover event processing, idempotency, invalid messages, retry scheduling, dead-letter handling, and the notification API.
+
+### 9.2 Queue Service Performance Testing
 
 The following previously recorded Queue Service performance results are included:
 
@@ -272,7 +370,7 @@ All 50 requests succeeded in both conditions. Artificial latency increased respo
 
 These measurements describe the Queue Service performance test, not a performance benchmark of the complete integrated system.
 
-### 8.3 Multi-Instance Testing
+### 9.3 Multi-Instance Testing
 
 Two Queue Service instances were tested using the same PostgreSQL database.
 
@@ -280,7 +378,7 @@ Concurrent booking requests received different turn numbers.
 
 Cross-instance idempotency was also tested. Repeating the same request through another instance returned the original booking instead of creating a duplicate.
 
-### 8.4 Outbox and RabbitMQ Testing
+### 9.4 Outbox and RabbitMQ Testing
 
 The Outbox Publisher was tested with RabbitMQ.
 
@@ -288,9 +386,41 @@ Events were successfully published after the broker became available again.
 
 The event types `booking_created`, `booking_cancelled`, and `patient_called` were verified.
 
-Notification consumption remains pending.
+Notification consumption was verified end-to-end. Events were consumed by the Notification Consumer, stored in PostgreSQL, and returned by the Notification Service API.
 
-## 9. Team Responsibilities
+The Notification Consumer was also stopped while bookings were created. Messages remained in RabbitMQ and were processed successfully after the consumer restarted.
+
+### 9.5 End-to-End Integration Testing
+
+The complete system was tested from a clean Docker Compose deployment. The verification covered:
+
+- Health checks for the Queue Service, Clinic Service, and Notification Service.
+- Creating clinics, activating and deactivating clinics, and managing working hours.
+- Rejecting bookings for unknown or inactive clinics.
+- Rejecting bookings without an idempotency key.
+- Booking turns with idempotency replay and duplicate patient protection.
+- Independent turn numbering between clinics.
+- Viewing queues, cancelling bookings, and calling the next patient.
+- Publishing events through the Outbox Publisher to RabbitMQ.
+- Consuming events and storing notifications.
+- Verifying notification event types, message content, and delivery status.
+- Filtering notifications by patient and event type.
+
+All end-to-end verification checks completed successfully.
+
+### 9.6 Failure Testing
+
+The following failure scenarios were tested:
+
+| Scenario | Result |
+|---|---|
+| RabbitMQ unavailable during event publishing | Events remained pending and were published after RabbitMQ recovered |
+| Notification Consumer stopped | Messages remained in RabbitMQ and were processed after restart |
+| Clinic Service unavailable during booking | Queue Service returned HTTP 503; booking succeeded after Clinic Service restarted |
+| Simulated notification delivery failure | Messages used the retry queue and reached the dead-letter queue after three attempts; notification status became `dead_lettered` |
+| Invalid notification message | Message moved directly to the dead-letter queue |
+
+## 10. Team Responsibilities
 
 | Team Member | Responsibility |
 |---|---|
@@ -299,22 +429,15 @@ Notification consumption remains pending.
 | Hadeel Al-Sakani | Notification Service |
 | All team members | System integration, testing, documentation, and presentation |
 
-## 10. Remaining Work
+## 11. Remaining Work
 
-The following tasks remain before the final project submission:
+The core implementation, integration, testing, and documentation are complete.
 
-- Complete the Notification Service implementation.
-- Integrate the Notification Service with RabbitMQ.
-- Verify that notifications are processed from published events.
-- Test the complete workflow across all three services.
-- Perform final end-to-end and failure testing.
-- Update the architecture diagram and API documentation.
-- Add Notification Service test results.
-- Record the final project demonstration.
+The following task remains before the final project submission:
 
-The Queue Service, Clinic Service, and their direct integration have already been implemented and verified.
+- Record the final project demonstration video.
 
-## 11. Conclusion
+## 12. Conclusion
 
 The Field Clinic Queue Management System demonstrates a microservices-based approach to managing patient queues in field clinics.
 
@@ -322,8 +445,8 @@ The Queue Service provides booking management, idempotency, concurrency control,
 
 The Clinic Service independently manages clinic information and working hours.
 
-The integration between these two services enables the Queue Service to validate clinic information before accepting new bookings.
+The Notification Service consumes asynchronous events, stores notifications reliably, handles retries and failures, and exposes notifications through a REST API.
 
-The project also demonstrates persistent storage using PostgreSQL and asynchronous event publishing using the Transactional Outbox Pattern and RabbitMQ.
+The integration between the three services enables the Queue Service to validate clinic information before accepting new bookings and enables the Notification Service to process booking, cancellation, and patient-calling events asynchronously.
 
-The final report will be extended after the Notification Service is implemented and the complete three-service system is integrated and tested.
+The project demonstrates persistent storage using PostgreSQL, synchronous communication between services, asynchronous event publishing using the Transactional Outbox Pattern and RabbitMQ, consumer idempotency, retry handling, dead-letter handling, and complete end-to-end integration and failure testing.
