@@ -1,4 +1,4 @@
-
+// Queue service - developed by Raghad
 from sqlalchemy import (
     Column,
     Integer,
