@@ -1,6 +1,5 @@
 # Field Clinic Queue Management System
-
-## 1. Project Overview
+ ## 1. Project Overview
 
 The Field Clinic Queue Management System is a distributed application designed to organize patient queues in field clinics.
 
